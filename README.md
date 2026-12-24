@@ -26,7 +26,7 @@ Calx is version 0.1. It is useful, and it is honest about its edges:
 - 385 functions is most of what everyday sheets use, not everything: the cube, database (`DSUM`…) and complex-number families are missing. An unknown function shows `#NAME?` and its formula text is kept, so nothing is lost on save.
 - One typeface; bold is drawn rather than a true bold cut. No printing.
 - Recalculation runs on one thread.
-- Tested by one person on Windows; the automated tests run on all three desktop systems.
+- The interface has been tried by hand only in the browser build. The desktop builds compile and pass the automated tests on Windows, macOS and Linux, but have had little hands-on use.
 
 ## Get it
 
@@ -121,6 +121,10 @@ The suite includes the conformance corpus. To re-run the comparison against Exce
 ## Contributing
 
 Bug reports with a formula or a small file attached are the most useful thing you can send. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## How it was made
+
+Calx was written by an AI coding agent (Claude, through Claude Code) in a single session, at the request of this repository's owner, who did not write the code. Judge it by what was checked rather than by who wrote it: the conformance corpus against Excel, the round trip of its files through Excel, and the test suite. If you find a wrong result, please open an issue.
 
 ## The name
 

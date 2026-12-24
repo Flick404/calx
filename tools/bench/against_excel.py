@@ -18,8 +18,12 @@ For each sheet (`calx-cli bench --help` lists them):
 The cells that sum up each sheet are compared between the two programs, so
 a row of timings is only printed for work that gave the same answers.
 
+Timings only mean something on a machine that is doing nothing else. If
+it cannot be kept idle, `--high-priority` runs both programs ahead of
+whatever else is running.
+
 Usage:  python tools/bench/against_excel.py [--repeat 7] [--sheets mixed,lookup,sumifs]
-                                            [--rows N] [--dir DIR] [--keep]
+                                            [--rows N] [--dir DIR] [--keep] [--high-priority]
 """
 
 import argparse
@@ -52,9 +56,14 @@ def build_calx():
     return os.path.join(ROOT, "target", "release", "calx-cli.exe")
 
 
+HIGH_PRIORITY = False
+
+
 def run_calx(exe, args):
     """Runs `calx-cli bench` and returns (times, checks, edits) read from what it prints."""
-    out = subprocess.run([exe, "bench", *args], capture_output=True, text=True, encoding="utf-8")
+    flags = subprocess.HIGH_PRIORITY_CLASS if HIGH_PRIORITY else 0
+    out = subprocess.run([exe, "bench", *args], capture_output=True, text=True, encoding="utf-8",
+                         creationflags=flags)
     if out.returncode != 0:
         sys.exit("calx-cli bench failed:\n" + out.stderr)
     times, checks, edits = {}, {}, []
@@ -89,6 +98,15 @@ class Excel:
         app.AskToUpdateLinks = False
         threads = app.MultiThreadedCalculation
         self.usual = (bool(threads.Enabled), int(threads.ThreadMode), int(threads.ThreadCount))
+        if HIGH_PRIORITY:
+            import win32api
+            import win32con
+            import win32process
+
+            _, pid = win32process.GetWindowThreadProcessId(app.Hwnd)
+            handle = win32api.OpenProcess(win32con.PROCESS_SET_INFORMATION, False, pid)
+            win32process.SetPriorityClass(handle, win32process.HIGH_PRIORITY_CLASS)
+            win32api.CloseHandle(handle)
         return self
 
     def use_threads(self, usual):
@@ -246,7 +264,11 @@ def main():
     parser.add_argument("--rows", type=int, help="rows for every sheet (default: each sheet's own)")
     parser.add_argument("--dir", help="where to put the workbooks (default: a temporary folder)")
     parser.add_argument("--keep", action="store_true", help="keep the workbooks")
+    parser.add_argument("--high-priority", action="store_true",
+                        help="run both programs at high priority (for a machine that is busy)")
     args = parser.parse_args()
+    global HIGH_PRIORITY
+    HIGH_PRIORITY = args.high_priority
 
     exe = build_calx()
     workdir = os.path.abspath(args.dir) if args.dir else tempfile.mkdtemp(prefix="calx_bench_")

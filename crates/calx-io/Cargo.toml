@@ -10,6 +10,6 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-calx-core = { path = "../calx-core", version = "0.1.0" }
+calx-core = { path = "../calx-core", version = "0.2.0" }
 quick-xml = "0.43"
 zip = { version = "9.10", default-features = false, features = ["deflate"] }

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+Recalculation is far quicker; the results are the same.
+
+- Long columns of filled-down formulas are recalculated in bulk: the formula is compiled once and run over a block of rows at a time, on all cores. A test suite holds this to cell-by-cell results over 117 formula shapes and random edits.
+- `SUM`, `AVERAGE`, the `SUMIFS` family and exact-match lookups (`VLOOKUP`, `MATCH`, `XLOOKUP`) read packed mirrors of the columns instead of walking the cells: a lookup no longer scans the table, and a conditional sum visits only the rows that hold the text it asks for.
+- An edit marks a span of rows as out of date rather than each cell, and a large range hands out its readers once, which removes a slowdown that grew with the square of the sheet when many cells changed at once.
+- Turning a number into text and `ROUND` take a quick exact path.
+- Timed against Excel on the same files (see the README): 24 to 39 times quicker on lookups and conditional sums, 3.7 to 9 times quicker on a mixed sheet. Saving a large workbook is still about twice as slow as in Excel.
+- `calx-cli bench` has two more sheets (`--sheet lookup`, `--sheet sumifs`) and `--repeat`, `--save`, `--read`; `tools/bench/against_excel.py` runs the comparison.
+- `Workbook::set_group_min` sets how long a run of formulas has to be to be recalculated in bulk (0 turns it off).
+
 ## 0.1.0
 
 The first release.

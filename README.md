@@ -20,12 +20,13 @@ A spreadsheet written in Rust: a calculation engine, an `.xlsx` reader and write
 
 ## What it does not do (yet)
 
-Calx is version 0.1. It is useful, and it is honest about its edges:
+Calx is version 0.2. It is useful, and it is honest about its edges:
 
 - No charts, pivot tables, conditional formatting, data validation, comments or macros. When a file that has them is opened, Calx says so, and they are not written back.
 - 385 functions is most of what everyday sheets use, not everything: the cube, database (`DSUM`…) and complex-number families are missing. An unknown function shows `#NAME?` and its formula text is kept, so nothing is lost on save.
 - One typeface; bold is drawn rather than a true bold cut. No printing.
-- Recalculation runs on one thread.
+- Saving a large workbook takes about twice as long as it does in Excel.
+- Only long columns of filled-down formulas are recalculated on all cores; other formulas run on one thread.
 - The interface has been tried by hand only in the browser build. The desktop builds compile and pass the automated tests on Windows, macOS and Linux, but have had little hands-on use.
 
 ## Get it
@@ -83,23 +84,39 @@ assert_eq!(wb.value(0, 2, 0), &Value::Number(1620.6));
 
 ## How fast
 
-Measured with `calx-cli bench` on a laptop, on a generated sheet of 100,000 rows and 400,003 formulas (a release build, one thread):
+Calx and Excel were timed on the same three generated workbooks, on one laptop (24 cores; Excel 16.0, build 20625, calculating on all 32 threads). Both programs gave the same results in every case.
 
-| | |
-| --- | --- |
-| Recalculate everything | 0.33 s (about 1.2 million formulas a second) |
-| Edit a cell that 100,000 formulas depend on | 67 ms |
-| Edit a cell that 11 formulas depend on, three of them sums over 100,000 rows | 18 ms |
-| Write the sheet as `.xlsx` (7 MB) | 1.0 s |
-| Read it back and recalculate | 1.5 s |
+| What is recalculated | Calx | Excel | |
+| --- | --- | --- | --- |
+| 40,002 exact-match lookups into a 20,000-row table | 1.5 ms | 55 ms | 37 times quicker |
+| The same, after one value in the table changed | 2.4 ms | 57 ms | 24 times quicker |
+| 601 `SUMIFS`, `COUNTIFS` and `AVERAGEIFS` over 100,000 rows | 2.7 ms | 107 ms | 39 times quicker |
+| The same, after one amount changed | 2.7 ms | 96 ms | 35 times quicker |
+| 400,003 formulas: arithmetic, `IF`, text and a running total | 3.5 ms | 13 ms | 3.7 times quicker |
+| The same, after a cell 100,000 formulas depend on changed | 1.2 ms | 11 ms | 9 times quicker |
+| The same, after a cell 11 formulas depend on changed | 0.6 ms | 5.4 ms | 9 times quicker |
 
-Run it yourself; the numbers will differ on your machine.
+Files are another matter: Calx opens the 400,003-formula workbook (7 MB) in about 0.9 s where Excel takes 0.7 s, and saves it in 0.9 s where Excel takes 0.5 s.
+
+How these were measured, and what to make of them:
+
+- Excel's figures were taken with the machine otherwise idle. Calx's were taken later the same day while another program was using about half the cores, so they are, if anything, on the slow side. Each is the median of nine runs.
+- The sheets are the kind bulk recalculation is made for: long columns of filled-down formulas. Formulas that are not part of such a column are evaluated one at a time, at about two million a second.
+- The mixed sheet gains least because two of its four columns resist being split up: a running total has to be added from the top down, and 100,000 pieces of text have to be built on every pass.
+- `python tools/bench/against_excel.py` repeats the whole comparison on any Windows machine with Excel; `calx-cli bench` times Calx alone. The numbers will differ on your machine.
 
 ## How recalculation works
 
-Every edit records the cells it touched. `recalc` walks the dependency index outwards from those cells and flags each formula downstream as out of date, then evaluates them one at a time. If a formula turns out to read a cell that is itself still out of date, its evaluation is set aside, that cell is evaluated first, and it is tried again. An explicit stack does the bookkeeping, so a chain of a million formulas never recurses, and a formula that ends up waiting for itself is a circular reference.
+Every edit records the cells it touched. `recalc` finds the formulas downstream of those cells, then evaluates them. If a formula turns out to read a cell that is itself still out of date, its evaluation is set aside, that cell is evaluated first, and it is tried again. An explicit stack does the bookkeeping, so a chain of a million formulas never recurses, and a formula that ends up waiting for itself is a circular reference. Because the order is discovered while evaluating, formulas that read cells they do not name (`INDIRECT`, `OFFSET`, spilled arrays) need no special treatment.
 
-Because the order is discovered while evaluating, formulas that read cells they do not name (`INDIRECT`, `OFFSET`, spilled arrays) need no special treatment. The details are in [`workbook.rs`](crates/calx-core/src/workbook.rs).
+Long columns are not evaluated a cell at a time, though. A column of formulas that were filled down is one formula as far as its shape goes, so Calx treats such a run of cells as a single *group*:
+
+- The formula is compiled once into a short program that works on a block of rows at a time. Where a block holds nothing but numbers, the arithmetic runs over plain arrays; everything else goes, element by element, through the very functions the ordinary evaluator uses. A group therefore gives exactly what its cells would give one by one, and a test suite holds it to that.
+- Blocks do not depend on one another, so they are worked out on all cores. A column that reads its own earlier rows, such as a running total, runs from the top down instead.
+- Each column a group reads is kept as a packed mirror of the cells: numbers in one array, each distinct piece of text once. `SUM`, the `SUMIFS` family and exact-match lookups read these mirrors as well, which is why a lookup does not walk the table and a `SUMIFS` visits only the rows that hold the text it asks for.
+- An edit marks a span of a group's rows as out of date, not each cell, so changing a cell that a hundred thousand formulas depend on costs about the same as the recalculation itself.
+
+Whatever a program cannot express (ranges that grow with the row, array results, volatile functions) is left to the one-at-a-time evaluator. The details are in [`workbook.rs`](crates/calx-core/src/workbook.rs) and [`bulk.rs`](crates/calx-core/src/bulk.rs).
 
 ## Where Calx deliberately differs
 

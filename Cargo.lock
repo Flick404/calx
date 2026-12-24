@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "calx-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "calx-core",
  "calx-io",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "calx-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "calx-core",
  "calx-io",
@@ -233,11 +233,11 @@ dependencies = [
 
 [[package]]
 name = "calx-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "calx-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "calx-core",
  "quick-xml 0.43.0",

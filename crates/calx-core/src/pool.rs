@@ -1,9 +1,11 @@
 //! A small pool of worker threads for work that splits into independent pieces.
 //!
 //! [`for_each`] calls a function once for every item of a list and returns
-//! when all the calls have finished. Items are handed to the calling thread
-//! and to the workers as each becomes free, so pieces of uneven size balance
-//! out. Where there are no threads to use (in the browser, or when the pool
+//! when all the calls have finished. Every thread has its own share of the
+//! list, the same share each time, so that a piece of a sheet tends to be
+//! worked on by the core that already has it in its cache; a thread that
+//! finishes early helps with what is left, so pieces of uneven size still
+//! balance out. Where there are no threads to use (in the browser, or when the pool
 //! is already busy with someone else's work) the calls simply run one after
 //! another on the calling thread, so callers never need a second code path.
 
@@ -45,13 +47,33 @@ mod imp {
 
     type Run = dyn Fn(usize) + Sync;
 
-    /// The work on offer: call `run(i)` for every `i` below `total`,
-    /// claiming each `i` from `next`.
+    /// The work on offer: call `run(i)` for every `i` below `total`. A call
+    /// for an item somebody else has taken does nothing; `left` counts the
+    /// items nobody has taken yet.
     #[derive(Clone, Copy)]
     struct Job {
         run: *const Run,
-        next: *const AtomicUsize,
+        left: *const AtomicUsize,
         total: usize,
+    }
+
+    /// Thread `who` of `threads` works through a job: its own share of the
+    /// items first, then whatever is left.
+    ///
+    /// # Safety
+    /// The job must still be on offer, or the caller must have joined it.
+    unsafe fn work(job: Job, who: usize, threads: usize) {
+        let run = &*job.run;
+        let left = &*job.left;
+        let (from, to) = (who * job.total / threads, (who + 1) * job.total / threads);
+        for i in from..to {
+            run(i);
+        }
+        if left.load(Ordering::Relaxed) > 0 {
+            for i in 0..job.total {
+                run(i);
+            }
+        }
     }
 
     // SAFETY: the pointers are only followed while the `for_each` call that
@@ -110,7 +132,7 @@ mod imp {
                 let shared = shared.clone();
                 let spawned = std::thread::Builder::new()
                     .name(format!("calx-{i}"))
-                    .spawn(move || worker(&shared));
+                    .spawn(move || worker(&shared, i, threads));
                 if spawned.is_ok() {
                     workers += 1;
                 }
@@ -127,7 +149,7 @@ mod imp {
         pool().workers + 1
     }
 
-    fn worker(shared: &Shared) {
+    fn worker(shared: &Shared, who: usize, threads: usize) {
         let mut seen = 0u64;
         loop {
             // Watch for a new job for a moment before sleeping.
@@ -147,7 +169,7 @@ mod imp {
                         // SAFETY: the job is still on offer, so its counter is alive.
                         Some(job)
                             if state.epoch != seen
-                                && unsafe { (*job.next).load(Ordering::Relaxed) } < job.total =>
+                                && unsafe { (*job.left).load(Ordering::Relaxed) } > 0 =>
                         {
                             seen = state.epoch;
                             state.active += 1;
@@ -164,17 +186,7 @@ mod imp {
             // SAFETY: `active` was raised under the lock while the job was
             // still on offer, and `for_each` waits for it to fall back to
             // zero before the things these pointers refer to go away.
-            let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
-                let run = &*job.run;
-                let next = &*job.next;
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= job.total {
-                        break;
-                    }
-                    run(i);
-                }
-            }));
+            let outcome = catch_unwind(AssertUnwindSafe(|| unsafe { work(job, who, threads) }));
             let mut state = shared.state.lock().unwrap();
             if outcome.is_err() {
                 state.panicked = true;
@@ -216,10 +228,11 @@ mod imp {
         };
         let total = items.len();
         let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|t| Mutex::new(Some(t))).collect();
-        let next = AtomicUsize::new(0);
+        let left = AtomicUsize::new(total);
         let run = |i: usize| {
             let item = slots[i].lock().unwrap().take();
             if let Some(item) = item {
+                left.fetch_sub(1, Ordering::Relaxed);
                 f(item);
             }
         };
@@ -233,7 +246,7 @@ mod imp {
             let mut state = pool.shared.state.lock().unwrap();
             state.job = Some(Job {
                 run: run_ptr,
-                next: &next,
+                left: &left,
                 total,
             });
             state.epoch += 1;
@@ -242,12 +255,17 @@ mod imp {
         }
         pool.shared.wake.notify_all();
         let finish = Finish(&pool.shared);
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= total {
-                break;
-            }
-            run(i);
+        // SAFETY: the job was published just above and `finish` keeps it alive.
+        unsafe {
+            work(
+                Job {
+                    run: run_ptr,
+                    left: &left,
+                    total,
+                },
+                0,
+                pool.workers + 1,
+            );
         }
         drop(finish);
         if pool.shared.state.lock().unwrap().panicked {

@@ -117,6 +117,17 @@ const PARALLEL_ROWS: usize = 4096;
 /// The shortest run of filled-down formulas that is recalculated in bulk.
 const GROUP_MIN: u32 = 8;
 
+/// Results of a group that are not in its cells yet. The cells of several
+/// groups are written in one pass over the rows, which is far cheaper than
+/// one pass for each.
+struct Unstored {
+    si: usize,
+    col: u32,
+    /// `(first row, rows)` of each block.
+    spans: Vec<(usize, usize)>,
+    blocks: Vec<bulk::Block>,
+}
+
 /// A group of filled-down formulas that reads a column, `drow` rows from
 /// each formula's own row.
 #[derive(Clone, Copy, Debug)]
@@ -146,6 +157,8 @@ pub struct Workbook {
     /// Every formula in the workbook is to be settled afresh.
     all_pending: bool,
     group_min: u32,
+    /// Results of groups recalculated so far that `flush` has yet to put in the cells.
+    unstored: Vec<Unstored>,
     /// The formulas registered one by one, listed when a full recalculation needs them.
     scalars: Option<Vec<CellKey>>,
     clock: Option<f64>,
@@ -220,6 +233,7 @@ impl Workbook {
             pending: Vec::new(),
             all_pending: false,
             group_min: GROUP_MIN,
+            unstored: Vec::new(),
             scalars: None,
             clock: None,
             rng: AtomicU64::new(0x2545_F491_4F6C_DD1D),
@@ -1725,6 +1739,18 @@ impl Workbook {
         if !blocked.is_empty() {
             return Err(blocked);
         }
+        // Anything that reads cells rather than mirrors needs the results of
+        // the groups before this one to be in their cells.
+        if !self.unstored.is_empty()
+            && (!prog.fixed.is_empty()
+                || prog.reads_cells
+                || prog.sources.iter().any(|s| {
+                    self.sheet_by_id(s.sheet)
+                        .is_some_and(|sheet| sheet.column_if_built(s.col).is_none())
+                }))
+        {
+            self.flush();
+        }
         // The parts of the formula that are the same for every row.
         let mut fixed = Vec::with_capacity(prog.fixed.len());
         let mut plain = true;
@@ -1747,6 +1773,7 @@ impl Workbook {
             return Ok(0);
         }
         let rows = (hi - lo) as usize + 1;
+        let mut spans_used = bulk::blocks(lo as usize, hi as usize);
         let results: Result<Vec<bulk::Block>, bulk::Bail> = {
             let cols = prog
                 .sources
@@ -1770,12 +1797,14 @@ impl Workbook {
                 // Rows that each do a lot of work are handed out a few at a time.
                 let share = rows
                     .div_ceil(4 * crate::pool::width())
-                    .clamp(1, crate::column::BLOCK);
+                    .next_power_of_two()
+                    .min(crate::column::BLOCK);
                 let spans = if prog.heavy {
                     bulk::pieces(lo as usize, hi as usize, share)
                 } else {
                     bulk::blocks(lo as usize, hi as usize)
                 };
+                spans_used = spans.clone();
                 let mut slots: Vec<Option<Result<bulk::Block, bulk::Bail>>> =
                     (0..spans.len()).map(|_| None).collect();
                 let work = |(slot, (first, n)): (
@@ -1800,68 +1829,121 @@ impl Workbook {
             self.dissolve_group(si, g, order);
             return Ok(0);
         };
-        self.store_group(si, col, lo, hi, blocks);
-        self.sheets[si].groups.settle(g);
-        Ok(rows)
-    }
-
-    /// Puts the results of a group's run into its cells and into the mirror
-    /// of its column.
-    fn store_group(&mut self, si: usize, col: u32, lo: u32, hi: u32, blocks: Vec<bulk::Block>) {
+        // The mirror now, for the groups that read this one; the cells later.
         let sheet = &mut self.sheets[si];
         if let Some(mut mirror) = sheet.take_column(col) {
             if blocks.iter().all(|b| matches!(b, bulk::Block::Num(_))) {
                 mirror.reserve_rows(hi as usize + 1);
-                let mut at = lo as usize;
-                for b in &blocks {
+                for (&(first, _), b) in spans_used.iter().zip(&blocks) {
                     if let bulk::Block::Num(v) = b {
-                        mirror.set_numbers(at, v);
-                        at += v.len();
+                        mirror.set_numbers(first, v);
                     }
                 }
                 sheet.set_column(col, mirror);
             }
             // A mirror of text is not kept up: the next reader builds a new one.
         }
-        let c = col as usize;
-        let mut rest = &mut sheet.rows[lo as usize..=hi as usize];
-        let mut items: Vec<(&mut [Vec<Cell>], bulk::Block)> = Vec::with_capacity(blocks.len());
-        for b in blocks {
-            let (head, tail) = rest.split_at_mut(b.len());
-            rest = tail;
-            items.push((head, b));
+        sheet.groups.settle(g);
+        self.unstored.push(Unstored {
+            si,
+            col,
+            spans: spans_used,
+            blocks,
+        });
+        Ok(rows)
+    }
+
+    /// Puts the results of the groups recalculated so far into their cells:
+    /// one pass over the rows, each block of rows on one thread.
+    fn flush(&mut self) {
+        let pending = std::mem::take(&mut self.unstored);
+        if pending.is_empty() {
+            return;
         }
-        let write = |(lines, block): (&mut [Vec<Cell>], bulk::Block)| match block {
-            bulk::Block::Num(v) => {
-                for (line, x) in lines.iter_mut().zip(v) {
-                    if let Some(cell) = line.get_mut(c) {
-                        cell.value = Value::Number(x);
-                    }
-                }
-            }
-            bulk::Block::Any(v) => {
-                for (line, x) in lines.iter_mut().zip(v) {
-                    if let Some(cell) = line.get_mut(c) {
-                        cell.value = x;
-                    }
-                }
-            }
-            bulk::Block::Text(t) => {
-                for (i, line) in lines.iter_mut().enumerate() {
-                    if let Some(cell) = line.get_mut(c) {
-                        let s = t.get(i);
-                        // Text that did not change keeps the string it has.
-                        if !matches!(&cell.value, Value::Text(old) if **old == *s) {
-                            cell.value = Value::text(s);
+        let mut sheets: Vec<usize> = pending.iter().map(|u| u.si).collect();
+        sheets.sort_unstable();
+        sheets.dedup();
+        let mut pending: Vec<Option<Unstored>> = pending.into_iter().map(Some).collect();
+        for si in sheets {
+            // What to write, by block of rows.
+            type Writes = Vec<(usize, usize, bulk::Block)>;
+            let mut by_block: std::collections::BTreeMap<usize, Writes> =
+                std::collections::BTreeMap::new();
+            let mut rows_to_write = 0usize;
+            for slot in pending.iter_mut() {
+                if slot.as_ref().is_some_and(|u| u.si == si) {
+                    if let Some(u) = slot.take() {
+                        for ((first, n), block) in u.spans.into_iter().zip(u.blocks) {
+                            rows_to_write += n;
+                            by_block
+                                .entry(first / crate::column::BLOCK)
+                                .or_default()
+                                .push((u.col as usize, first, block));
                         }
                     }
                 }
             }
-        };
-        if (hi - lo) as usize + 1 >= PARALLEL_ROWS {
-            crate::pool::for_each(items, write);
-        } else {
-            items.into_iter().for_each(write);
+            let lines = &mut self.sheets[si].rows;
+            let total = lines.len();
+            let mut rest: &mut [Vec<Cell>] = lines.as_mut_slice();
+            let mut at = 0usize;
+            let mut items: Vec<(usize, &mut [Vec<Cell>], Writes)> =
+                Vec::with_capacity(by_block.len());
+            for (block, writes) in by_block {
+                let start = block * crate::column::BLOCK;
+                let end = (start + crate::column::BLOCK).min(total);
+                if start >= end || start < at {
+                    continue;
+                }
+                let (_, tail) = rest.split_at_mut(start - at);
+                let (mine, tail) = tail.split_at_mut(end - start);
+                rest = tail;
+                at = end;
+                items.push((start, mine, writes));
+            }
+            let write = |(start, lines, writes): (usize, &mut [Vec<Cell>], Writes)| {
+                for (c, first, block) in writes {
+                    let Some(lines) = lines.get_mut(first - start..) else {
+                        continue;
+                    };
+                    match block {
+                        bulk::Block::Num(v) => {
+                            for (line, x) in lines.iter_mut().zip(v) {
+                                if let Some(cell) = line.get_mut(c) {
+                                    // A cell that already shows the number is left alone.
+                                    if !matches!(cell.value, Value::Number(old) if old.to_bits() == x.to_bits())
+                                    {
+                                        cell.value = Value::Number(x);
+                                    }
+                                }
+                            }
+                        }
+                        bulk::Block::Any(v) => {
+                            for (line, x) in lines.iter_mut().zip(v) {
+                                if let Some(cell) = line.get_mut(c) {
+                                    cell.value = x;
+                                }
+                            }
+                        }
+                        bulk::Block::Text(t) => {
+                            for (i, line) in lines.iter_mut().enumerate().take(t.len()) {
+                                if let Some(cell) = line.get_mut(c) {
+                                    let s = t.get(i);
+                                    // Text that did not change keeps the string it has.
+                                    if !matches!(&cell.value, Value::Text(old) if **old == *s) {
+                                        cell.value = Value::text(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            if rows_to_write >= PARALLEL_ROWS {
+                crate::pool::for_each(items, write);
+            } else {
+                items.into_iter().for_each(write);
+            }
         }
     }
 
@@ -1905,6 +1987,8 @@ impl Workbook {
                         }
                     }
                 } else {
+                    // A single formula reads cells: put the groups' results there first.
+                    self.flush();
                     evaluated += 1;
                     let (value, mut blocked, array) = self.eval_cell(key);
                     blocked.retain(|b| self.is_dirty(*b));
@@ -1961,6 +2045,7 @@ impl Workbook {
                 }
             }
         }
+        self.flush();
         // Only reached with cells still dirty if the safety limit tripped.
         if steps > limit {
             let leftovers: Vec<CellKey> = order

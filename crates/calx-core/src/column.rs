@@ -91,13 +91,20 @@ pub(crate) fn error_of(code: f64) -> ErrorKind {
 impl Column {
     /// Mirrors column `col` of a sheet's rows.
     pub fn of(rows: &[Vec<Cell>], col: usize) -> Column {
-        let mut c = Column::default();
-        c.resize(rows.len());
+        let n = rows.len();
+        let mut c = Column {
+            kinds: vec![EMPTY; n],
+            nums: vec![0.0; n],
+            ..Column::default()
+        };
         let mut last: Option<(*const u8, u32)> = None;
         for (r, line) in rows.iter().enumerate() {
             let Some(cell) = line.get(col) else { continue };
-            match &cell.value {
-                Value::Empty => {}
+            match cell.value.scalar() {
+                Value::Number(x) => {
+                    c.kinds[r] = NUM;
+                    c.nums[r] = *x;
+                }
                 Value::Text(s) => {
                     // Neighbouring cells often share one piece of text.
                     let ptr = s.as_ptr();
@@ -106,11 +113,28 @@ impl Column {
                         _ => c.intern(s),
                     };
                     last = Some((ptr, id));
-                    c.put_text(r, id);
+                    if c.text.is_empty() {
+                        c.text = vec![0; n];
+                    }
+                    c.kinds[r] = TEXT;
+                    c.text[r] = id;
                 }
-                v => c.set(r, v),
+                Value::Bool(b) => {
+                    c.kinds[r] = BOOL;
+                    c.nums[r] = if *b { 1.0 } else { 0.0 };
+                }
+                Value::Error(e) => {
+                    c.kinds[r] = ERR;
+                    c.nums[r] = error_code(*e);
+                }
+                Value::Empty | Value::Array(_) => {}
             }
         }
+        c.odd = c
+            .kinds
+            .chunks(BLOCK)
+            .map(|block| block.iter().filter(|k| **k != NUM).count() as u32)
+            .collect();
         c
     }
 

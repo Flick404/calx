@@ -104,6 +104,8 @@ pub(crate) struct Program {
     /// Each row is a good deal of work (a lookup, a conditional sum), so
     /// even a short run is worth spreading over the cores.
     pub heavy: bool,
+    /// Some function is handed references, which it follows to the cells.
+    pub reads_cells: bool,
     /// For a chain of the form `above ± x` or `above * x`: the operator, the
     /// register of `x`, and whether the cell above is the left operand.
     running: Option<(BinOp, usize, bool)>,
@@ -295,8 +297,15 @@ pub(crate) fn compile(
             .any(|a| matches!(a, Arg::Fixed(_) | Arg::Block { .. })),
         _ => false,
     });
+    let reads_cells = c.ops.iter().any(|op| match op {
+        Op::Call { args, .. } => args
+            .iter()
+            .any(|a| !matches!(a, Arg::Reg(_) | Arg::Missing)),
+        _ => false,
+    });
     Some(Program {
         heavy,
+        reads_cells,
         ops: c.ops,
         result,
         sources: c.sources,
@@ -587,6 +596,10 @@ pub(crate) struct Texts {
 }
 
 impl Texts {
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
     pub fn get(&self, i: usize) -> &str {
         let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
         &self.text[start..self.ends[i] as usize]
@@ -598,16 +611,6 @@ pub(crate) enum Block {
     Num(Vec<f64>),
     Any(Vec<Value>),
     Text(Texts),
-}
-
-impl Block {
-    pub fn len(&self) -> usize {
-        match self {
-            Block::Num(v) => v.len(),
-            Block::Any(v) => v.len(),
-            Block::Text(t) => t.ends.len(),
-        }
-    }
 }
 
 /// Everything a program needs to run over the rows of its group.

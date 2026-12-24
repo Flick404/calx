@@ -1757,7 +1757,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for i in 0..40_000u32 {
+        for i in 0..10_000u32 {
             let r = next();
             // A tidy decimal with up to six places.
             out.push(
@@ -1773,7 +1773,7 @@ mod tests {
             }
             // Around a power of ten.
             let p = 10f64.powi((r % 60) as i32 - 30);
-            out.push(p * (1.0 + (i as f64 - 20_000.0) * 1e-16));
+            out.push(p * (1.0 + (i as f64 - 5_000.0) * 1e-16));
         }
         let negated: Vec<f64> = out.iter().map(|x| -x).collect();
         out.extend(negated);

@@ -7,3 +7,4 @@ Thumbs.db
 /web/pkg
 *.xlsx#
 ~$*
+.claude/

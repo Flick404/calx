@@ -956,7 +956,7 @@ impl CalxApp {
                     continue;
                 }
                 let style = self.wb.styles().get(cell.style);
-                let shown = calx_core::format_value(&cell.value, &style.num_fmt);
+                let shown = calx_core::format_value(cell.value, &style.num_fmt);
                 // Text with no colour of its own stays readable on any fill.
                 let ink = match style.fill {
                     None => p.text,
@@ -1012,13 +1012,8 @@ impl CalxApp {
                 if galley.size().x > avail && !style.wrap {
                     if cell.value.is_number() {
                         // A number that does not fit is shown shorter, or as marks, never cut off.
-                        text = self.shorter_number(
-                            &cell.value,
-                            &style.num_fmt,
-                            avail,
-                            &font,
-                            &painter,
-                        );
+                        text =
+                            self.shorter_number(cell.value, &style.num_fmt, avail, &font, &painter);
                         galley = painter
                             .layout_job(LayoutJob::single_section(text.clone(), format.clone()));
                     } else if align == Align2::LEFT_BOTTOM {
@@ -1113,7 +1108,7 @@ impl CalxApp {
         let anchor = sheet.spill_anchor(ar, ac).unwrap_or((ar, ac));
         if let Some((rows, cols)) = sheet
             .cell(anchor.0, anchor.1)
-            .and_then(|c| c.formula.as_ref())
+            .and_then(|c| c.formula)
             .and_then(|f| f.spill_size())
         {
             if let Some(rect) =

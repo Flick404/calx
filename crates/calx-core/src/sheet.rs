@@ -1,4 +1,10 @@
 //! One sheet of cells.
+//!
+//! The cells are stored column by column: each column keeps its values in
+//! one list, its formulas in another, and so on. A pass down a column —
+//! which is what `SUM(B:B)`, a lookup, or the recalculation of a filled-down
+//! formula all come to — then reads and writes memory that lies together,
+//! and several cores can each fill their own stretch of the same column.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -52,16 +58,17 @@ impl Formula {
     }
 }
 
-/// A single cell: its value, the formula that produced it (if any) and its style.
-#[derive(Clone, Debug, Default)]
-pub struct Cell {
-    pub value: Value,
-    pub formula: Option<Box<Formula>>,
+/// A single cell, as seen through its sheet: its value, the formula that
+/// produced it (if any) and its style.
+#[derive(Clone, Copy, Debug)]
+pub struct Cell<'a> {
+    pub value: &'a Value,
+    pub formula: Option<&'a Formula>,
     pub style: StyleId,
     pub(crate) flags: u8,
 }
 
-impl Cell {
+impl Cell<'_> {
     /// True when the cell holds nothing at all: no value, formula or formatting.
     pub fn is_blank(&self) -> bool {
         self.formula.is_none() && self.value.is_empty() && self.style == 0 && self.flags == 0
@@ -75,6 +82,67 @@ impl Cell {
     /// True when the value was spilled here by an array formula in another cell.
     pub fn is_spilled(&self) -> bool {
         self.flags & GHOST != 0
+    }
+}
+
+/// One column of a sheet, row 0 first. The four lists are always the same length.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Col {
+    pub values: Vec<Value>,
+    pub formulas: Vec<Option<Box<Formula>>>,
+    pub styles: Vec<StyleId>,
+    pub flags: Vec<u8>,
+}
+
+impl Col {
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn resize(&mut self, len: usize) {
+        self.values.resize(len, Value::Empty);
+        self.formulas.resize_with(len, || None);
+        self.styles.resize(len, 0);
+        self.flags.resize(len, 0);
+    }
+
+    fn is_blank(&self, r: usize) -> bool {
+        self.formulas[r].is_none()
+            && self.values[r].is_empty()
+            && self.styles[r] == 0
+            && self.flags[r] == 0
+    }
+
+    fn view(&self, r: usize) -> Cell<'_> {
+        Cell {
+            value: &self.values[r],
+            formula: self.formulas[r].as_deref(),
+            style: self.styles[r],
+            flags: self.flags[r],
+        }
+    }
+
+    /// Makes room for `count` blank cells before row `at`.
+    fn insert_rows(&mut self, at: usize, count: usize) {
+        if at >= self.len() {
+            return;
+        }
+        self.values.splice(at..at, (0..count).map(|_| Value::Empty));
+        self.formulas.splice(at..at, (0..count).map(|_| None));
+        self.styles.splice(at..at, (0..count).map(|_| 0));
+        self.flags.splice(at..at, (0..count).map(|_| 0));
+    }
+
+    /// Removes `count` cells from row `at` on.
+    fn delete_rows(&mut self, at: usize, count: usize) {
+        if at >= self.len() {
+            return;
+        }
+        let end = (at + count).min(self.len());
+        self.values.drain(at..end);
+        self.formulas.drain(at..end);
+        self.styles.drain(at..end);
+        self.flags.drain(at..end);
     }
 }
 
@@ -111,12 +179,14 @@ impl std::fmt::Debug for Mirrors {
     }
 }
 
-/// A sheet: a sparse-ish grid stored row by row.
+/// A sheet: a grid of cells stored column by column.
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub(crate) id: SheetId,
     pub(crate) name: String,
-    pub(crate) rows: Vec<Vec<Cell>>,
+    pub(crate) cols: Vec<Col>,
+    /// The length of the longest column.
+    height: u32,
     pub(crate) mirrors: Mirrors,
     /// Runs of filled-down formulas that are recalculated in bulk.
     pub(crate) groups: Groups,
@@ -143,7 +213,8 @@ impl Sheet {
         Sheet {
             id,
             name: name.to_string(),
-            rows: Vec::new(),
+            cols: Vec::new(),
+            height: 0,
             mirrors: Mirrors::default(),
             groups: Groups::default(),
             dirty: Vec::new(),
@@ -166,49 +237,126 @@ impl Sheet {
         &self.name
     }
 
+    /// The cell at a position, if the sheet stores anything that far out.
     #[inline]
-    pub fn cell(&self, row: u32, col: u32) -> Option<&Cell> {
-        self.rows
-            .get(row as usize)
-            .and_then(|r| r.get(col as usize))
+    pub fn cell(&self, row: u32, col: u32) -> Option<Cell<'_>> {
+        let c = self.cols.get(col as usize)?;
+        ((row as usize) < c.len()).then(|| c.view(row as usize))
     }
 
+    /// True when the sheet stores a cell at this position (blank or not).
     #[inline]
-    pub(crate) fn cell_mut(&mut self, row: u32, col: u32) -> Option<&mut Cell> {
-        self.rows
-            .get_mut(row as usize)
-            .and_then(|r| r.get_mut(col as usize))
+    pub(crate) fn has(&self, row: u32, col: u32) -> bool {
+        self.cols
+            .get(col as usize)
+            .is_some_and(|c| (row as usize) < c.len())
     }
 
-    pub(crate) fn cell_or_create(&mut self, row: u32, col: u32) -> &mut Cell {
+    /// The column that stores `(row, col)`, grown as far as it has to be.
+    pub(crate) fn slot(&mut self, row: u32, col: u32) -> &mut Col {
         let (r, c) = (row as usize, col as usize);
-        if self.rows.len() <= r {
-            self.rows.resize_with(r + 1, Vec::new);
+        if self.cols.len() <= c {
+            self.cols.resize_with(c + 1, Col::default);
         }
-        let line = &mut self.rows[r];
-        if line.len() <= c {
-            line.resize_with(c + 1, Cell::default);
+        let column = &mut self.cols[c];
+        if column.len() <= r {
+            column.resize(r + 1);
+            self.height = self.height.max(row + 1);
         }
-        &mut line[c]
+        column
+    }
+
+    #[inline]
+    pub(crate) fn flags(&self, row: u32, col: u32) -> u8 {
+        match self.cols.get(col as usize) {
+            Some(c) => c.flags.get(row as usize).copied().unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// The flags of a cell the sheet stores.
+    #[inline]
+    pub(crate) fn flags_mut(&mut self, row: u32, col: u32) -> Option<&mut u8> {
+        self.cols.get_mut(col as usize)?.flags.get_mut(row as usize)
+    }
+
+    #[inline]
+    pub(crate) fn formula(&self, row: u32, col: u32) -> Option<&Formula> {
+        self.cols
+            .get(col as usize)?
+            .formulas
+            .get(row as usize)?
+            .as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn formula_mut(&mut self, row: u32, col: u32) -> Option<&mut Formula> {
+        self.cols
+            .get_mut(col as usize)?
+            .formulas
+            .get_mut(row as usize)?
+            .as_deref_mut()
+    }
+
+    /// Puts a formula in a cell, creating the cell if need be.
+    pub(crate) fn set_formula(&mut self, row: u32, col: u32, formula: Box<Formula>) {
+        self.slot(row, col).formulas[row as usize] = Some(formula);
+    }
+
+    /// Removes the formula of a cell and hands it over.
+    pub(crate) fn take_formula(&mut self, row: u32, col: u32) -> Option<Box<Formula>> {
+        self.cols
+            .get_mut(col as usize)?
+            .formulas
+            .get_mut(row as usize)?
+            .take()
+    }
+
+    pub(crate) fn set_style(&mut self, row: u32, col: u32, style: StyleId) {
+        self.slot(row, col).styles[row as usize] = style;
+    }
+
+    /// Calls `f` with every formula of the sheet, column by column.
+    pub(crate) fn each_formula_mut(&mut self, f: &mut dyn FnMut(u32, u32, &mut Formula)) {
+        for (c, col) in self.cols.iter_mut().enumerate() {
+            for (r, slot) in col.formulas.iter_mut().enumerate() {
+                if let Some(formula) = slot {
+                    f(r as u32, c as u32, formula);
+                }
+            }
+        }
+    }
+
+    /// The positions of the cells for which `wanted` holds, row by row.
+    pub(crate) fn positions(&self, wanted: &dyn Fn(Cell<'_>) -> bool) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for (c, col) in self.cols.iter().enumerate() {
+            for r in 0..col.len() {
+                if wanted(col.view(r)) {
+                    out.push((r as u32, c as u32));
+                }
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     // ---- values and their mirrors ------------------------------------------
 
     /// Stores a value in a cell, creating the cell if need be. Every change
-    /// to a cell's value goes through here or through `write_existing`, so
-    /// that the column mirrors stay true.
+    /// to a cell's value goes through here, through `write_existing`, or
+    /// through the bulk engine (which writes whole stretches of a column
+    /// and its mirror together), so that the column mirrors stay true.
     pub(crate) fn write(&mut self, row: u32, col: u32, value: Value) {
         self.mirror(row, col, &value);
-        self.cell_or_create(row, col).value = value;
+        self.slot(row, col).values[row as usize] = value;
     }
 
     /// Stores a value in a cell that exists already; does nothing otherwise.
     pub(crate) fn write_existing(&mut self, row: u32, col: u32, value: Value) {
-        if self.cell(row, col).is_some() {
+        if self.has(row, col) {
             self.mirror(row, col, &value);
-            if let Some(cell) = self.cell_mut(row, col) {
-                cell.value = value;
-            }
+            self.cols[col as usize].values[row as usize] = value;
         }
     }
 
@@ -234,7 +382,10 @@ impl Sheet {
         if let Some(c) = &cols[i] {
             return c.clone();
         }
-        let c = Arc::new(Column::of(&self.rows, i));
+        let c = Arc::new(match self.cols.get(i) {
+            Some(column) => Column::of(&column.values),
+            None => Column::default(),
+        });
         cols[i] = Some(c.clone());
         c
     }
@@ -269,21 +420,24 @@ impl Sheet {
 
     /// Flags a formula cell as out of date. False if it already was, or is not a formula.
     pub(crate) fn flag_dirty(&mut self, row: u32, col: u32) -> bool {
-        match self.cell_mut(row, col) {
-            Some(c) if c.formula.is_some() && c.flags & DIRTY == 0 => {
-                c.flags |= DIRTY;
-                self.count_dirty(col, 1);
-                true
-            }
-            _ => false,
+        let Some(column) = self.cols.get_mut(col as usize) else {
+            return false;
+        };
+        let r = row as usize;
+        if r < column.len() && column.formulas[r].is_some() && column.flags[r] & DIRTY == 0 {
+            column.flags[r] |= DIRTY;
+            self.count_dirty(col, 1);
+            true
+        } else {
+            false
         }
     }
 
     /// Clears the flags a cell carries while it waits to be recalculated.
     pub(crate) fn settle_flags(&mut self, row: u32, col: u32) {
-        if let Some(c) = self.cell_mut(row, col) {
-            let was_dirty = c.flags & DIRTY != 0;
-            c.flags &= !(DIRTY | IN_PROGRESS);
+        if let Some(flags) = self.flags_mut(row, col) {
+            let was_dirty = *flags & DIRTY != 0;
+            *flags &= !(DIRTY | IN_PROGRESS);
             if was_dirty {
                 self.count_dirty(col, -1);
             }
@@ -304,71 +458,129 @@ impl Sheet {
         self.dirty.get(col as usize).copied().unwrap_or(0)
     }
 
+    /// Clears every flag on the sheet and whatever was spilled into it.
+    /// The column mirrors are dropped with it.
+    pub(crate) fn reset(&mut self) {
+        self.ghosts.clear();
+        self.groups.clear();
+        self.drop_mirrors();
+        self.dirty.clear();
+        self.dirty_total = 0;
+        for col in &mut self.cols {
+            for r in 0..col.len() {
+                if col.flags[r] & GHOST != 0 {
+                    col.values[r] = Value::Empty;
+                }
+                col.flags[r] = 0;
+                if let Some(f) = col.formulas[r].as_mut() {
+                    f.spill = None;
+                    f.watch = None;
+                }
+            }
+        }
+    }
+
+    // ---- size ------------------------------------------------------------------
+
     /// The value of a cell; empty for cells that were never touched.
     pub fn value(&self, row: u32, col: u32) -> &Value {
-        self.cell(row, col).map(|c| &c.value).unwrap_or(&EMPTY)
+        match self.cols.get(col as usize) {
+            Some(c) => c.values.get(row as usize).unwrap_or(&EMPTY),
+            None => &EMPTY,
+        }
     }
 
     /// The number of rows the sheet stores. Rows at or past this index are empty.
     pub fn stored_rows(&self) -> u32 {
-        self.rows.len() as u32
+        self.height
     }
 
-    /// The length of the longest stored row. Columns at or past this index are empty.
+    /// The number of columns the sheet stores. Columns at or past this index are empty.
     pub fn stored_cols(&self) -> u32 {
-        self.rows.iter().map(|r| r.len()).max().unwrap_or(0) as u32
+        self.cols.len() as u32
+    }
+
+    fn size_where(&self, counts: impl Fn(&Col, usize) -> bool) -> (u32, u32) {
+        let mut rows = 0u32;
+        let mut cols = 0u32;
+        for (c, col) in self.cols.iter().enumerate() {
+            if let Some(r) = (0..col.len()).rev().find(|r| counts(col, *r)) {
+                rows = rows.max(r as u32 + 1);
+                cols = c as u32 + 1;
+            }
+        }
+        (rows, cols)
     }
 
     /// `(rows, cols)` just large enough to hold every cell with a value or formula.
     pub fn used_size(&self) -> (u32, u32) {
-        let mut rows = 0u32;
-        let mut cols = 0u32;
-        for (r, line) in self.rows.iter().enumerate() {
-            if let Some(c) = line
-                .iter()
-                .rposition(|c| !c.value.is_empty() || c.formula.is_some())
-            {
-                rows = r as u32 + 1;
-                cols = cols.max(c as u32 + 1);
-            }
-        }
-        (rows, cols)
+        self.size_where(|col, r| !col.values[r].is_empty() || col.formulas[r].is_some())
     }
 
     /// `(rows, cols)` just large enough to hold every cell that is not blank,
     /// including cells that only carry formatting.
     pub fn extent(&self) -> (u32, u32) {
-        let mut rows = 0u32;
-        let mut cols = 0u32;
-        for (r, line) in self.rows.iter().enumerate() {
-            if let Some(c) = line.iter().rposition(|c| !c.is_blank()) {
-                rows = r as u32 + 1;
-                cols = cols.max(c as u32 + 1);
-            }
-        }
-        (rows, cols)
+        self.size_where(|col, r| !col.is_blank(r))
     }
 
     /// Every cell that is not blank, row by row.
-    pub fn cells(&self) -> impl Iterator<Item = (u32, u32, &Cell)> {
-        self.rows.iter().enumerate().flat_map(|(r, line)| {
-            line.iter()
+    pub fn cells(&self) -> impl Iterator<Item = (u32, u32, Cell<'_>)> {
+        (0..self.height as usize).flat_map(move |r| {
+            self.cols
+                .iter()
                 .enumerate()
-                .filter(|(_, c)| !c.is_blank())
-                .map(move |(c, cell)| (r as u32, c as u32, cell))
+                .filter(move |(_, col)| r < col.len() && !col.is_blank(r))
+                .map(move |(c, col)| (r as u32, c as u32, col.view(r)))
         })
     }
 
-    /// Drops blank cells at the ends of rows and blank rows at the end of the sheet.
+    /// Drops blank cells at the ends of columns and blank columns at the end of the sheet.
     pub(crate) fn trim(&mut self) {
-        for line in &mut self.rows {
-            while line.last().is_some_and(Cell::is_blank) {
-                line.pop();
+        for col in &mut self.cols {
+            let mut len = col.len();
+            while len > 0 && col.is_blank(len - 1) {
+                len -= 1;
             }
+            col.resize(len);
         }
-        while self.rows.last().is_some_and(Vec::is_empty) {
-            self.rows.pop();
+        while self.cols.last().is_some_and(|c| c.len() == 0) {
+            self.cols.pop();
         }
+        self.height = self.cols.iter().map(Col::len).max().unwrap_or(0) as u32;
+    }
+
+    // ---- inserting and deleting rows and columns --------------------------------
+
+    /// Makes room for `count` blank rows before row `at`. Cells only move
+    /// here; references are the workbook's business.
+    pub(crate) fn insert_rows(&mut self, at: u32, count: u32) {
+        for col in &mut self.cols {
+            col.insert_rows(at as usize, count as usize);
+        }
+        self.height = self.cols.iter().map(Col::len).max().unwrap_or(0) as u32;
+    }
+
+    pub(crate) fn delete_rows(&mut self, at: u32, count: u32) {
+        for col in &mut self.cols {
+            col.delete_rows(at as usize, count as usize);
+        }
+        self.height = self.cols.iter().map(Col::len).max().unwrap_or(0) as u32;
+    }
+
+    pub(crate) fn insert_cols(&mut self, at: u32, count: u32) {
+        let a = at as usize;
+        if a < self.cols.len() {
+            self.cols.splice(a..a, (0..count).map(|_| Col::default()));
+        }
+    }
+
+    pub(crate) fn delete_cols(&mut self, at: u32, count: u32) {
+        let a = at as usize;
+        if a < self.cols.len() {
+            let end = (a + count as usize).min(self.cols.len());
+            self.cols.drain(a..end);
+        }
+        self.height = self.cols.iter().map(Col::len).max().unwrap_or(0) as u32;
     }
 
     pub fn col_width(&self, col: u32) -> f32 {

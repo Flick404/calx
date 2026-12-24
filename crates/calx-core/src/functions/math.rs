@@ -562,7 +562,7 @@ fn subtotal(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
                 c.visit_area(area, &mut |r, col, v| {
                     let nested = sheet
                         .and_then(|s| s.cell(area.r1 + r, area.c1 + col))
-                        .and_then(|cell| cell.formula.as_ref())
+                        .and_then(|cell| cell.formula)
                         .is_some_and(
                             |f| matches!(&f.expr, Expr::Func(spec, _) if spec.name == "SUBTOTAL"),
                         );

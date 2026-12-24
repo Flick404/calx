@@ -311,7 +311,7 @@ fn verify(args: &[String]) -> Result<(), String> {
     let mut volatile = 0usize;
     for cached in &loaded.cached {
         let cell = wb.cell(cached.sheet, cached.row, cached.col);
-        let Some(formula) = cell.and_then(|c| c.formula.as_ref()) else {
+        let Some(formula) = cell.and_then(|c| c.formula) else {
             continue;
         };
         let ours = wb.value(cached.sheet, cached.row, cached.col);

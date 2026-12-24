@@ -183,8 +183,8 @@ impl ParseContext for Workbook {
     }
 }
 
-fn content_of(c: &Cell) -> Content {
-    if let Some(f) = &c.formula {
+fn content_of(c: Cell<'_>) -> Content {
+    if let Some(f) = c.formula {
         Content::Formula(f.expr.clone())
     } else if c.flags & GHOST != 0 || c.value.is_empty() {
         Content::Empty
@@ -395,13 +395,7 @@ impl Workbook {
         };
         let mut changed = false;
         for s in &mut self.sheets {
-            for line in &mut s.rows {
-                for cell in line {
-                    if let Some(f) = cell.formula.as_mut() {
-                        changed |= f.expr.resolve_sheets(&lookup);
-                    }
-                }
-            }
+            s.each_formula_mut(&mut |_, _, f| changed |= f.expr.resolve_sheets(&lookup));
         }
         for n in &mut self.names {
             changed |= n.expr.resolve_sheets(&lookup);
@@ -413,7 +407,7 @@ impl Workbook {
 
     // ---- reading cells -------------------------------------------------
 
-    pub fn cell(&self, sheet: usize, row: u32, col: u32) -> Option<&Cell> {
+    pub fn cell(&self, sheet: usize, row: u32, col: u32) -> Option<Cell<'_>> {
         self.sheets.get(sheet).and_then(|s| s.cell(row, col))
     }
 
@@ -450,7 +444,7 @@ impl Workbook {
 
     /// The cell's formula with its leading `=`, if it has one.
     pub fn formula_text(&self, sheet: usize, row: u32, col: u32) -> Option<String> {
-        let f = self.cell(sheet, row, col)?.formula.as_ref()?;
+        let f = self.cell(sheet, row, col)?.formula?;
         Some(format!("={}", self.print_expr(&f.expr, false)))
     }
 
@@ -509,7 +503,7 @@ impl Workbook {
                 text: String::new(),
                 color: None,
             },
-            Some(c) => numfmt::format_value(&c.value, &self.styles.get(c.style).num_fmt),
+            Some(c) => numfmt::format_value(c.value, &self.styles.get(c.style).num_fmt),
         }
     }
 
@@ -780,13 +774,16 @@ impl Workbook {
         if stored == 0 || r1 >= stored {
             return;
         }
+        let cols = self.sheets[sheet].stored_cols();
+        if cols == 0 || c1 >= cols {
+            return;
+        }
         self.begin_group();
         for r in r1..=r2.min(stored - 1) {
-            let len = self.sheets[sheet].rows[r as usize].len() as u32;
-            if len == 0 || c1 >= len {
-                continue;
-            }
-            for c in c1..=c2.min(len - 1) {
+            for c in c1..=c2.min(cols - 1) {
+                if !self.sheets[sheet].has(r, c) {
+                    continue;
+                }
                 self.put(
                     sheet,
                     r,
@@ -864,7 +861,7 @@ impl Workbook {
         }
         let sid = self.sheets[si].id;
         let key = (sid, row, col);
-        let exists = self.sheets[si].cell(row, col).is_some();
+        let exists = self.sheets[si].has(row, col);
         if !exists
             && matches!(
                 content,
@@ -896,23 +893,26 @@ impl Workbook {
                 }
                 Content::Formula(expr) => {
                     // What it reads is worked out when it is next recalculated.
-                    let c = self.sheets[si].cell_or_create(row, col);
-                    c.formula = Some(Box::new(Formula {
-                        expr,
-                        precedents: Box::new([]),
-                        volatile: false,
-                        spill: None,
-                        watch: None,
-                        array: false,
-                    }));
+                    self.sheets[si].set_formula(
+                        row,
+                        col,
+                        Box::new(Formula {
+                            expr,
+                            precedents: Box::new([]),
+                            volatile: false,
+                            spill: None,
+                            watch: None,
+                            array: false,
+                        }),
+                    );
                     self.pending.push(key);
                 }
             }
             self.seeds.push(key);
         }
         if let Some(s) = style {
-            if exists || s != 0 || self.sheets[si].cell(row, col).is_some() {
-                self.sheets[si].cell_or_create(row, col).style = s;
+            if exists || s != 0 || self.sheets[si].has(row, col) {
+                self.sheets[si].set_style(row, col, s);
             }
         }
         if let Some(before) = before {
@@ -936,14 +936,17 @@ impl Workbook {
         let registered;
         let (was_ghost, formula) = {
             let sheet = &mut self.sheets[si];
-            let Some(cell) = sheet.cell_mut(row, col) else {
+            if !sheet.has(row, col) {
                 return;
-            };
-            let ghost = cell.flags & GHOST != 0;
-            let was_dirty = cell.flags & DIRTY != 0;
-            registered = cell.flags & REG != 0;
-            cell.flags = 0;
-            let formula = cell.formula.take();
+            }
+            let flags = sheet.flags(row, col);
+            let ghost = flags & GHOST != 0;
+            let was_dirty = flags & DIRTY != 0;
+            registered = flags & REG != 0;
+            if let Some(f) = sheet.flags_mut(row, col) {
+                *f = 0;
+            }
+            let formula = sheet.take_formula(row, col);
             if was_dirty {
                 sheet.count_dirty(col, -1);
             }
@@ -992,8 +995,8 @@ impl Workbook {
                         if self.sheets[si].ghosts.get(&(r, c)) == Some(&(row, col)) {
                             self.sheets[si].ghosts.remove(&(r, c));
                             self.sheets[si].write_existing(r, c, Value::Empty);
-                            if let Some(cell) = self.sheets[si].cell_mut(r, c) {
-                                cell.flags &= !GHOST;
+                            if let Some(f) = self.sheets[si].flags_mut(r, c) {
+                                *f &= !GHOST;
                             }
                             self.seeds.push((sid, r, c));
                         }
@@ -1068,23 +1071,7 @@ impl Workbook {
         self.scalars = None;
         for sheet in &mut self.sheets {
             // Spilled values are derived data; drop them and let the recalculation restore them.
-            sheet.ghosts.clear();
-            sheet.groups.clear();
-            sheet.drop_mirrors();
-            sheet.dirty.clear();
-            sheet.dirty_total = 0;
-            for line in &mut sheet.rows {
-                for cell in line {
-                    if cell.flags & GHOST != 0 {
-                        cell.value = Value::Empty;
-                    }
-                    cell.flags = 0;
-                    if let Some(f) = cell.formula.as_mut() {
-                        f.spill = None;
-                        f.watch = None;
-                    }
-                }
-            }
+            sheet.reset();
         }
         self.all_pending = true;
         self.all_dirty = true;
@@ -1092,13 +1079,18 @@ impl Workbook {
 
     // ---- recalculation -------------------------------------------------
 
-    fn cell_at(&self, key: CellKey) -> Option<&Cell> {
+    fn cell_at(&self, key: CellKey) -> Option<Cell<'_>> {
         self.sheet_by_id(key.0).and_then(|s| s.cell(key.1, key.2))
     }
 
-    fn cell_at_mut(&mut self, key: CellKey) -> Option<&mut Cell> {
+    fn flags_at_mut(&mut self, key: CellKey) -> Option<&mut u8> {
         let si = self.index_of(key.0)?;
-        self.sheets[si].cell_mut(key.1, key.2)
+        self.sheets[si].flags_mut(key.1, key.2)
+    }
+
+    fn formula_at_mut(&mut self, key: CellKey) -> Option<&mut Formula> {
+        let si = self.index_of(key.0)?;
+        self.sheets[si].formula_mut(key.1, key.2)
     }
 
     /// The group a cell belongs to, as (position of its sheet, group).
@@ -1162,10 +1154,7 @@ impl Workbook {
     fn register(&mut self, si: usize, row: u32, col: u32) {
         let sid = self.sheets[si].id;
         let key = (sid, row, col);
-        let Some(f) = self.sheets[si]
-            .cell(row, col)
-            .and_then(|c| c.formula.as_ref())
-        else {
+        let Some(f) = self.sheets[si].formula(row, col) else {
             return;
         };
         let precedents = self.precedents_of(&f.expr, sid);
@@ -1176,12 +1165,13 @@ impl Workbook {
         if volatile {
             self.volatile.insert(key);
         }
-        if let Some(cell) = self.sheets[si].cell_mut(row, col) {
-            cell.flags |= REG;
-            if let Some(f) = cell.formula.as_mut() {
-                f.precedents = precedents;
-                f.volatile = volatile;
-            }
+        let sheet = &mut self.sheets[si];
+        if let Some(flags) = sheet.flags_mut(row, col) {
+            *flags |= REG;
+        }
+        if let Some(f) = sheet.formula_mut(row, col) {
+            f.precedents = precedents;
+            f.volatile = volatile;
         }
         self.scalars = None;
     }
@@ -1189,14 +1179,15 @@ impl Workbook {
     /// Takes a formula registered on its own out of the dependency index.
     fn deregister(&mut self, si: usize, row: u32, col: u32) {
         let key = (self.sheets[si].id, row, col);
-        let Some(cell) = self.sheets[si].cell_mut(row, col) else {
+        let sheet = &mut self.sheets[si];
+        let Some(flags) = sheet.flags_mut(row, col) else {
             return;
         };
-        if cell.flags & REG == 0 {
+        if *flags & REG == 0 {
             return;
         }
-        cell.flags &= !REG;
-        let Some(f) = cell.formula.as_mut() else {
+        *flags &= !REG;
+        let Some(f) = sheet.formula_mut(row, col) else {
             return;
         };
         let precedents = std::mem::take(&mut f.precedents);
@@ -1213,11 +1204,7 @@ impl Workbook {
     /// The run of cells around `(row, col)` whose formulas are one formula filled down.
     fn run_of(&self, si: usize, row: u32, col: u32) -> (u32, u32) {
         let s = &self.sheets[si];
-        let expr = |r: u32| {
-            s.cell(r, col)
-                .and_then(|c| c.formula.as_ref())
-                .map(|f| &f.expr)
-        };
+        let expr = |r: u32| s.formula(r, col).map(|f| &f.expr);
         let (mut top, mut bottom) = (row, row);
         while top > 0 {
             match (expr(top - 1), expr(top)) {
@@ -1256,8 +1243,7 @@ impl Workbook {
         // A formula that spills, or wants to, is not part of any group.
         for r in top..=bottom {
             let spills = self.sheets[si]
-                .cell(r, col)
-                .and_then(|c| c.formula.as_ref())
+                .formula(r, col)
                 .is_none_or(|f| f.spill.is_some() || f.watch.is_some());
             if spills {
                 return false;
@@ -1342,12 +1328,8 @@ impl Workbook {
             self.pending.clear();
             let mut all = Vec::new();
             for s in &self.sheets {
-                for (r, line) in s.rows.iter().enumerate() {
-                    for (c, cell) in line.iter().enumerate() {
-                        if cell.formula.is_some() {
-                            all.push((s.id, r as u32, c as u32));
-                        }
-                    }
+                for (r, c) in s.positions(&|cell| cell.formula.is_some()) {
+                    all.push((s.id, r, c));
                 }
             }
             all
@@ -1366,8 +1348,7 @@ impl Workbook {
                 None
             } else {
                 self.sheets[si]
-                    .cell(row, col)
-                    .and_then(|c| c.formula.as_ref())
+                    .formula(row, col)
                     .and_then(|f| bulk::compile(self, &f.expr, sid, row, col))
             };
             let Some(prog) = prog else {
@@ -1427,12 +1408,8 @@ impl Workbook {
         if self.scalars.is_none() {
             let mut list = Vec::new();
             for s in &self.sheets {
-                for (r, line) in s.rows.iter().enumerate() {
-                    for (c, cell) in line.iter().enumerate() {
-                        if cell.flags & REG != 0 {
-                            list.push((s.id, r as u32, c as u32));
-                        }
-                    }
+                for (r, c) in s.positions(&|cell| cell.flags & REG != 0) {
+                    list.push((s.id, r, c));
                 }
             }
             self.scalars = Some(list);
@@ -1440,8 +1417,8 @@ impl Workbook {
         let list = self.scalars.take().unwrap_or_default();
         for &key in &list {
             self.flag_dirty(key);
-            if let Some(c) = self.cell_at_mut(key) {
-                c.flags &= !IN_PROGRESS;
+            if let Some(flags) = self.flags_at_mut(key) {
+                *flags &= !IN_PROGRESS;
             }
             order.push(key);
         }
@@ -1488,7 +1465,7 @@ impl Workbook {
                 // The cells an array formula spills into change when it does.
                 if let Some((rows, cols)) = self
                     .cell_at(k)
-                    .and_then(|c| c.formula.as_ref())
+                    .and_then(|c| c.formula)
                     .and_then(|f| f.spill)
                 {
                     for i in 0..rows {
@@ -1632,11 +1609,7 @@ impl Workbook {
 
     fn eval_cell(&self, key: CellKey) -> (Value, Vec<CellKey>, bool) {
         let (sid, row, col) = key;
-        let Some(expr) = self
-            .cell_at(key)
-            .and_then(|c| c.formula.as_ref())
-            .map(|f| &f.expr)
-        else {
+        let Some(expr) = self.cell_at(key).and_then(|c| c.formula).map(|f| &f.expr) else {
             return (Value::Empty, Vec::new(), false);
         };
         let mut ctx = EvalCtx::new(self, sid, row, col);
@@ -1867,93 +1840,54 @@ impl Workbook {
     }
 
     /// Puts the results of the groups recalculated so far into their cells:
-    /// one pass over the rows, each block of rows on one thread.
+    /// each block of rows of a column on one thread.
     fn flush(&mut self) {
         let pending = std::mem::take(&mut self.unstored);
         if pending.is_empty() {
             return;
         }
         let _t = crate::trace::span(|| "write results into cells".to_string());
-        let mut sheets: Vec<usize> = pending.iter().map(|u| u.si).collect();
-        sheets.sort_unstable();
-        sheets.dedup();
-        let mut pending: Vec<Option<Unstored>> = pending.into_iter().map(Some).collect();
-        for si in sheets {
-            // What to write, by block of rows.
-            type Writes = Vec<(usize, usize, bulk::Block)>;
-            let mut by_block: std::collections::BTreeMap<usize, Writes> =
-                std::collections::BTreeMap::new();
-            let mut rows_to_write = 0usize;
-            for slot in pending.iter_mut() {
-                if slot.as_ref().is_some_and(|u| u.si == si) {
-                    if let Some(u) = slot.take() {
-                        for ((first, n), block) in u.spans.into_iter().zip(u.blocks) {
-                            rows_to_write += n;
-                            by_block
-                                .entry(first / crate::column::BLOCK)
-                                .or_default()
-                                .push((u.col as usize, first, block));
+        for u in pending {
+            let (Some(&(first, _)), Some(&(last, n))) = (u.spans.first(), u.spans.last()) else {
+                continue;
+            };
+            let Some(column) = self.sheets[u.si].cols.get_mut(u.col as usize) else {
+                continue;
+            };
+            let Some(mut rest) = column.values.get_mut(first..last + n) else {
+                continue;
+            };
+            let mut items: Vec<(&mut [Value], bulk::Block)> = Vec::with_capacity(u.blocks.len());
+            for block in u.blocks {
+                let (mine, tail) = rest.split_at_mut(block.len());
+                rest = tail;
+                items.push((mine, block));
+            }
+            let write = |(cells, block): (&mut [Value], bulk::Block)| match block {
+                bulk::Block::Num(v) => {
+                    for (cell, x) in cells.iter_mut().zip(v) {
+                        // A cell that already shows the number is left alone.
+                        if !matches!(cell, Value::Number(old) if old.to_bits() == x.to_bits()) {
+                            *cell = Value::Number(x);
                         }
                     }
                 }
-            }
-            let lines = &mut self.sheets[si].rows;
-            let total = lines.len();
-            let mut rest: &mut [Vec<Cell>] = lines.as_mut_slice();
-            let mut at = 0usize;
-            let mut items: Vec<(usize, &mut [Vec<Cell>], Writes)> =
-                Vec::with_capacity(by_block.len());
-            for (block, writes) in by_block {
-                let start = block * crate::column::BLOCK;
-                let end = (start + crate::column::BLOCK).min(total);
-                if start >= end || start < at {
-                    continue;
+                bulk::Block::Any(v) => {
+                    for (cell, x) in cells.iter_mut().zip(v) {
+                        *cell = x;
+                    }
                 }
-                let (_, tail) = rest.split_at_mut(start - at);
-                let (mine, tail) = tail.split_at_mut(end - start);
-                rest = tail;
-                at = end;
-                items.push((start, mine, writes));
-            }
-            let write = |(start, lines, writes): (usize, &mut [Vec<Cell>], Writes)| {
-                for (c, first, block) in writes {
-                    let Some(lines) = lines.get_mut(first - start..) else {
-                        continue;
-                    };
-                    match block {
-                        bulk::Block::Num(v) => {
-                            for (line, x) in lines.iter_mut().zip(v) {
-                                if let Some(cell) = line.get_mut(c) {
-                                    // A cell that already shows the number is left alone.
-                                    if !matches!(cell.value, Value::Number(old) if old.to_bits() == x.to_bits())
-                                    {
-                                        cell.value = Value::Number(x);
-                                    }
-                                }
-                            }
-                        }
-                        bulk::Block::Any(v) => {
-                            for (line, x) in lines.iter_mut().zip(v) {
-                                if let Some(cell) = line.get_mut(c) {
-                                    cell.value = x;
-                                }
-                            }
-                        }
-                        bulk::Block::Text(t) => {
-                            for (i, line) in lines.iter_mut().enumerate().take(t.len()) {
-                                if let Some(cell) = line.get_mut(c) {
-                                    let s = t.get(i);
-                                    // Text that did not change keeps the string it has.
-                                    if !matches!(&cell.value, Value::Text(old) if **old == *s) {
-                                        cell.value = Value::text(s);
-                                    }
-                                }
-                            }
+                bulk::Block::Text(t) => {
+                    for (i, cell) in cells.iter_mut().enumerate() {
+                        let s = t.get(i);
+                        // Text that did not change keeps the string it has.
+                        if !matches!(&*cell, Value::Text(old) if **old == *s) {
+                            *cell = Value::text(s);
                         }
                     }
                 }
             };
-            if rows_to_write >= PARALLEL_ROWS {
+            if last + n - first >= PARALLEL_ROWS {
                 crate::pool::for_each(items, write);
             } else {
                 items.into_iter().for_each(write);
@@ -2009,14 +1943,14 @@ impl Workbook {
                     blocked.retain(|b| self.is_dirty(*b));
                     if blocked.is_empty() {
                         stack.pop();
-                        if let Some(f) = self.cell_at_mut(key).and_then(|c| c.formula.as_mut()) {
+                        if let Some(f) = self.formula_at_mut(key) {
                             f.array = array;
                         }
                         self.store(key, value, &mut order);
                         continue;
                     }
-                    if let Some(c) = self.cell_at_mut(key) {
-                        c.flags |= IN_PROGRESS;
+                    if let Some(flags) = self.flags_at_mut(key) {
+                        *flags |= IN_PROGRESS;
                     }
                     blocked
                 };
@@ -2041,8 +1975,8 @@ impl Workbook {
                             } else if self.in_progress(k) {
                                 if grouped {
                                     // Tried again once the groups in the loop are single cells.
-                                    if let Some(c) = self.cell_at_mut(k) {
-                                        c.flags &= !IN_PROGRESS;
+                                    if let Some(flags) = self.flags_at_mut(k) {
+                                        *flags &= !IN_PROGRESS;
                                     }
                                     order.push(k);
                                 } else {
@@ -2125,10 +2059,7 @@ impl Workbook {
         let Some(si) = self.index_of(sid) else {
             return;
         };
-        let (old_spill, old_watch) = match self.sheets[si]
-            .cell(row, col)
-            .and_then(|c| c.formula.as_ref())
-        {
+        let (old_spill, old_watch) = match self.sheets[si].formula(row, col) {
             Some(f) => (f.spill, f.watch),
             None => (None, None),
         };
@@ -2149,10 +2080,10 @@ impl Workbook {
                             }
                             let v = settle(arr.get(i as usize, j as usize));
                             let (r, c) = (row + i, col + j);
-                            let cell = self.sheets[si].cell_or_create(r, c);
-                            let was_ghost = cell.flags & GHOST != 0;
-                            cell.flags |= GHOST;
-                            if !was_ghost || cell.value != v {
+                            let column = self.sheets[si].slot(r, c);
+                            let was_ghost = column.flags[r as usize] & GHOST != 0;
+                            column.flags[r as usize] |= GHOST;
+                            if !was_ghost || column.values[r as usize] != v {
                                 self.sheets[si].write(r, c, v);
                                 changed.push((sid, r, c));
                             }
@@ -2184,8 +2115,8 @@ impl Workbook {
                     if self.sheets[si].ghosts.get(&(r, c)) == Some(&(row, col)) {
                         self.sheets[si].ghosts.remove(&(r, c));
                         self.sheets[si].write_existing(r, c, Value::Empty);
-                        if let Some(cell) = self.sheets[si].cell_mut(r, c) {
-                            cell.flags &= !GHOST;
+                        if let Some(flags) = self.sheets[si].flags_mut(r, c) {
+                            *flags &= !GHOST;
                         }
                         changed.push((sid, r, c));
                     }
@@ -2203,7 +2134,7 @@ impl Workbook {
         let sheet = &mut self.sheets[si];
         sheet.write_existing(row, col, scalar);
         sheet.settle_flags(row, col);
-        if let Some(f) = sheet.cell_mut(row, col).and_then(|c| c.formula.as_mut()) {
+        if let Some(f) = sheet.formula_mut(row, col) {
             f.spill = new_spill;
             f.watch = new_watch;
         }
@@ -2289,34 +2220,11 @@ impl Workbook {
         let sheet = &mut self.sheets[si];
         sheet.trim();
         sheet.drop_mirrors();
-        let (a, n) = (at as usize, count as usize);
         match (rows, insert) {
-            (true, true) => {
-                if a < sheet.rows.len() {
-                    sheet.rows.splice(a..a, (0..n).map(|_| Vec::new()));
-                }
-            }
-            (true, false) => {
-                if a < sheet.rows.len() {
-                    let end = (a + n).min(sheet.rows.len());
-                    sheet.rows.drain(a..end);
-                }
-            }
-            (false, true) => {
-                for line in &mut sheet.rows {
-                    if a < line.len() {
-                        line.splice(a..a, (0..n).map(|_| Cell::default()));
-                    }
-                }
-            }
-            (false, false) => {
-                for line in &mut sheet.rows {
-                    if a < line.len() {
-                        let end = (a + n).min(line.len());
-                        line.drain(a..end);
-                    }
-                }
-            }
+            (true, true) => sheet.insert_rows(at, count),
+            (true, false) => sheet.delete_rows(at, count),
+            (false, true) => sheet.insert_cols(at, count),
+            (false, false) => sheet.delete_cols(at, count),
         }
         // Sizes and merged blocks move with their rows and columns.
         let sizes = if rows {
@@ -2341,13 +2249,9 @@ impl Workbook {
 
         for s in &mut self.sheets {
             let own = s.id;
-            for line in &mut s.rows {
-                for cell in line {
-                    if let Some(f) = cell.formula.as_mut() {
-                        f.expr.adjust(own, &edit);
-                    }
-                }
-            }
+            s.each_formula_mut(&mut |_, _, f| {
+                f.expr.adjust(own, &edit);
+            });
         }
         for n in &mut self.names {
             n.expr.adjust(u32::MAX, &edit);

@@ -283,7 +283,7 @@ fn sheet_part(
         s.row_heights.keys().map(|&r| (r, String::new())).collect();
     for (r, c, cell) in s.cells() {
         let line = lines.entry(r).or_default();
-        write_cell(wb, s, r, c, cell, xfs, strings, string_uses, line);
+        write_cell(wb, s, r, c, &cell, xfs, strings, string_uses, line);
     }
     out.push_str("<sheetData>");
     for (r, cells) in &lines {

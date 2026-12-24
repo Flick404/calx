@@ -13,7 +13,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::sheet::Cell;
 use crate::util::FxHashMap;
 use crate::value::{ErrorKind, Value};
 
@@ -89,18 +88,17 @@ pub(crate) fn error_of(code: f64) -> ErrorKind {
 }
 
 impl Column {
-    /// Mirrors column `col` of a sheet's rows.
-    pub fn of(rows: &[Vec<Cell>], col: usize) -> Column {
-        let n = rows.len();
+    /// Mirrors the values of a column.
+    pub fn of(values: &[Value]) -> Column {
+        let n = values.len();
         let mut c = Column {
             kinds: vec![EMPTY; n],
             nums: vec![0.0; n],
             ..Column::default()
         };
         let mut last: Option<(*const u8, u32)> = None;
-        for (r, line) in rows.iter().enumerate() {
-            let Some(cell) = line.get(col) else { continue };
-            match cell.value.scalar() {
+        for (r, value) in values.iter().enumerate() {
+            match value.scalar() {
                 Value::Number(x) => {
                     c.kinds[r] = NUM;
                     c.nums[r] = *x;
@@ -439,16 +437,7 @@ mod tests {
     use super::*;
 
     fn column(values: &[Value]) -> Column {
-        let rows: Vec<Vec<Cell>> = values
-            .iter()
-            .map(|v| {
-                vec![Cell {
-                    value: v.clone(),
-                    ..Cell::default()
-                }]
-            })
-            .collect();
-        Column::of(&rows, 0)
+        Column::of(values)
     }
 
     #[test]

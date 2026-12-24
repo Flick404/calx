@@ -274,7 +274,7 @@ impl<'a> EvalCtx<'a> {
                 if !s.groups.waiting.is_empty() {
                     self.note_group(s, sheet, row, col);
                 }
-                &c.value
+                c.value
             }
             None => &EMPTY,
         }
@@ -353,7 +353,8 @@ impl<'a> EvalCtx<'a> {
         let Some(s) = wb.sheet_by_id(a.sheet) else {
             return;
         };
-        if s.rows.is_empty() || a.r1 as usize >= s.rows.len() {
+        let stored = s.stored_rows();
+        if stored == 0 || a.r1 >= stored || s.cols.is_empty() || a.c1 as usize >= s.cols.len() {
             return;
         }
         if !s.groups.waiting.is_empty() {
@@ -361,24 +362,38 @@ impl<'a> EvalCtx<'a> {
                 self.blocked.borrow_mut().push((a.sheet, r, c));
             });
         }
-        let last_row = (a.r2 as usize).min(s.rows.len() - 1);
-        for r in a.r1 as usize..=last_row {
-            let line = &s.rows[r];
-            if a.c1 as usize >= line.len() {
-                continue;
-            }
-            let last_col = (a.c2 as usize).min(line.len() - 1);
-            for (c, cell) in line
-                .iter()
-                .enumerate()
-                .take(last_col + 1)
-                .skip(a.c1 as usize)
-            {
-                if cell.flags & (DIRTY | GHOST) != 0 {
-                    self.note(s, a.sheet, r as u32, c as u32, cell.flags);
+        let first = a.r1 as usize;
+        let past = a.r2.min(stored - 1) as usize + 1;
+        let last_col = (a.c2 as usize).min(s.cols.len() - 1);
+        if a.c1 as usize == last_col {
+            // One column: straight down its values.
+            let col = &s.cols[last_col];
+            let past = past.min(col.len());
+            for r in first..past {
+                let flags = col.flags[r];
+                if flags & (DIRTY | GHOST) != 0 {
+                    self.note(s, a.sheet, r as u32, a.c1, flags);
                 }
-                if !cell.value.is_empty() {
-                    f(r as u32 - a.r1, c as u32 - a.c1, &cell.value);
+                let value = &col.values[r];
+                if !value.is_empty() {
+                    f(r as u32 - a.r1, 0, value);
+                }
+            }
+            return;
+        }
+        for r in first..past {
+            for c in a.c1 as usize..=last_col {
+                let col = &s.cols[c];
+                if r >= col.len() {
+                    continue;
+                }
+                let flags = col.flags[r];
+                if flags & (DIRTY | GHOST) != 0 {
+                    self.note(s, a.sheet, r as u32, c as u32, flags);
+                }
+                let value = &col.values[r];
+                if !value.is_empty() {
+                    f(r as u32 - a.r1, c as u32 - a.c1, value);
                 }
             }
         }

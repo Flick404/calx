@@ -96,7 +96,7 @@ fn sample_survives_a_save_and_a_load() {
         assert_eq!(back.sheet(i).name(), s.name());
         assert_eq!(back.sheet(i).cells().count(), s.cells().count());
         for (r, c, cell) in s.cells() {
-            assert_eq!(back.value(i, r, c), &cell.value, "{}", cell_name(r, c));
+            assert_eq!(back.value(i, r, c), cell.value, "{}", cell_name(r, c));
             assert_eq!(back.formula_text(i, r, c), wb.formula_text(i, r, c));
             assert_eq!(back.style(i, r, c), wb.style(i, r, c));
         }

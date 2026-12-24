@@ -152,7 +152,7 @@ fn formulas_across_sheets_and_spills() {
     let back = round_trip(&wb);
     for (s, sheet) in wb.sheets().iter().enumerate() {
         for (r, c, cell) in sheet.cells() {
-            assert_eq!(back.value(s, r, c), &cell.value);
+            assert_eq!(back.value(s, r, c), cell.value);
             assert_eq!(back.formula_text(s, r, c), wb.formula_text(s, r, c));
             assert_eq!(back.cell(s, r, c).unwrap().is_spilled(), cell.is_spilled());
         }

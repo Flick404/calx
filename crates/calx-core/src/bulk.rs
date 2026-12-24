@@ -613,6 +613,16 @@ pub(crate) enum Block {
     Text(Texts),
 }
 
+impl Block {
+    pub fn len(&self) -> usize {
+        match self {
+            Block::Num(v) => v.len(),
+            Block::Any(v) => v.len(),
+            Block::Text(t) => t.len(),
+        }
+    }
+}
+
 /// Everything a program needs to run over the rows of its group.
 pub(crate) struct Run<'a> {
     pub wb: &'a Workbook,

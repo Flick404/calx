@@ -118,7 +118,7 @@ fn main() {
             r + 1,
             json_string(src),
             json_string(&xlsx),
-            json_value(&cell.value)
+            json_value(cell.value)
         );
     }
 }

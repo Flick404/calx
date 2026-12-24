@@ -254,7 +254,7 @@ fn assert_same(one: &Workbook, other: &Workbook, what: &str) {
                 );
                 let arrays = |wb: &Workbook| {
                     wb.cell(s, r, c)
-                        .and_then(|cell| cell.formula.as_ref())
+                        .and_then(|cell| cell.formula)
                         .map(|f| f.uses_arrays())
                 };
                 assert_eq!(

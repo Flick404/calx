@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 
 use super::grid::Grid;
+use crate::column::{self, Column};
 use crate::eval::{nearly_equal, EvalCtx, Operand};
 use crate::input::text_to_number;
 use crate::util::cmp_text;
@@ -24,7 +25,7 @@ enum Target {
     Number(f64),
     Bool(bool),
     /// A text pattern, which may hold `*` and `?` wildcards.
-    Text(String),
+    Text(Pattern),
     Blank,
     Error(ErrorKind),
 }
@@ -83,7 +84,7 @@ impl Criteria {
                 } else if let Some(e) = ErrorKind::parse(rest) {
                     Target::Error(e)
                 } else {
-                    Target::Text(rest.to_string())
+                    Target::Text(Pattern::new(rest))
                 };
                 Criteria { op, target }
             }
@@ -97,7 +98,7 @@ impl Criteria {
                 text_to_number(t).is_some_and(|(x, _)| nearly_equal(x, *n))
             }
             (Target::Bool(b), Value::Bool(x)) => b == x,
-            (Target::Text(p), Value::Text(t)) => wildcard_match(p, t),
+            (Target::Text(p), Value::Text(t)) => p.matches(t),
             (Target::Blank, Value::Empty) => true,
             (Target::Blank, Value::Text(t)) => t.is_empty() && self.op == Op::Eq,
             (Target::Error(e), Value::Error(x)) => e == x,
@@ -117,7 +118,7 @@ impl Criteria {
                             Ordering::Greater
                         }
                     }
-                    (Target::Text(p), Value::Text(t)) => cmp_text(t, p),
+                    (Target::Text(p), Value::Text(t)) => cmp_text(t, &p.source),
                     (Target::Bool(b), Value::Bool(x)) => x.cmp(b),
                     _ => return false,
                 };
@@ -130,6 +131,15 @@ impl Criteria {
             }
         }
     }
+
+    /// The text this criterion asks for (in lower case), when all it says
+    /// is "equals this text".
+    fn wanted_text(&self) -> Option<&str> {
+        match (&self.op, &self.target) {
+            (Op::Eq, Target::Text(p)) => p.literal.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// True when the text holds a wildcard character.
@@ -137,54 +147,177 @@ pub(crate) fn has_wildcards(s: &str) -> bool {
     s.contains(['*', '?', '~'])
 }
 
-/// Case-insensitive match where `*` stands for any run of characters,
-/// `?` for exactly one, and `~` makes the next character literal.
-pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
-    #[derive(Clone, Copy, PartialEq)]
-    enum P {
-        Any,
-        One,
-        Lit(char),
-    }
-    let mut pat: Vec<P> = Vec::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '*' => {
-                if pat.last() != Some(&P::Any) {
-                    pat.push(P::Any);
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Piece {
+    Any,
+    One,
+    Lit(char),
+}
+
+/// A text pattern made ready for matching many times over: `*` stands for
+/// any run of characters, `?` for exactly one, `~` makes the next character
+/// literal, and case is ignored.
+#[derive(Clone, Debug)]
+pub(crate) struct Pattern {
+    source: String,
+    /// The whole pattern in lower case, when it holds no wildcards.
+    literal: Option<String>,
+    pieces: Vec<Piece>,
+}
+
+impl Pattern {
+    pub fn new(pattern: &str) -> Pattern {
+        if !has_wildcards(pattern) {
+            return Pattern {
+                source: pattern.to_string(),
+                literal: Some(column::fold(pattern)),
+                pieces: Vec::new(),
+            };
+        }
+        let mut pieces: Vec<Piece> = Vec::with_capacity(pattern.len());
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' => {
+                    if pieces.last() != Some(&Piece::Any) {
+                        pieces.push(Piece::Any);
+                    }
                 }
+                '?' => pieces.push(Piece::One),
+                '~' => match chars.next() {
+                    Some(n) => pieces.extend(n.to_lowercase().map(Piece::Lit)),
+                    None => pieces.push(Piece::Lit('~')),
+                },
+                other => pieces.extend(other.to_lowercase().map(Piece::Lit)),
             }
-            '?' => pat.push(P::One),
-            '~' => match chars.next() {
-                Some(n) => pat.extend(n.to_lowercase().map(P::Lit)),
-                None => pat.push(P::Lit('~')),
-            },
-            other => pat.extend(other.to_lowercase().map(P::Lit)),
+        }
+        Pattern {
+            source: pattern.to_string(),
+            literal: None,
+            pieces,
         }
     }
-    let txt: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
-    let (mut p, mut t) = (0usize, 0usize);
-    let mut star: Option<(usize, usize)> = None;
-    while t < txt.len() {
-        if p < pat.len() && (pat[p] == P::One || pat[p] == P::Lit(txt[t])) {
+
+    pub fn matches(&self, text: &str) -> bool {
+        if let Some(literal) = &self.literal {
+            return if text.is_ascii() {
+                text.len() == literal.len()
+                    && text
+                        .bytes()
+                        .zip(literal.bytes())
+                        .all(|(a, b)| a.to_ascii_lowercase() == b)
+            } else {
+                text.chars()
+                    .flat_map(char::to_lowercase)
+                    .eq(literal.chars())
+            };
+        }
+        // Short texts are lower-cased on the stack.
+        let mut short = ['\0'; 64];
+        let mut long: Vec<char> = Vec::new();
+        let mut n = 0usize;
+        for ch in text.chars().flat_map(char::to_lowercase) {
+            if n < short.len() && long.is_empty() {
+                short[n] = ch;
+            } else {
+                if long.is_empty() {
+                    long.extend_from_slice(&short[..n]);
+                }
+                long.push(ch);
+            }
+            n += 1;
+        }
+        let txt: &[char] = if long.is_empty() { &short[..n] } else { &long };
+        let pat = &self.pieces;
+        let (mut p, mut t) = (0usize, 0usize);
+        let mut star: Option<(usize, usize)> = None;
+        while t < txt.len() {
+            if p < pat.len() && (pat[p] == Piece::One || pat[p] == Piece::Lit(txt[t])) {
+                p += 1;
+                t += 1;
+            } else if p < pat.len() && pat[p] == Piece::Any {
+                star = Some((p, t));
+                p += 1;
+            } else if let Some((sp, st)) = star {
+                p = sp + 1;
+                t = st + 1;
+                star = Some((sp, st + 1));
+            } else {
+                return false;
+            }
+        }
+        while p < pat.len() && pat[p] == Piece::Any {
             p += 1;
-            t += 1;
-        } else if p < pat.len() && pat[p] == P::Any {
-            star = Some((p, t));
-            p += 1;
-        } else if let Some((sp, st)) = star {
-            p = sp + 1;
-            t = st + 1;
-            star = Some((sp, st + 1));
-        } else {
-            return false;
+        }
+        p == pat.len()
+    }
+}
+
+/// Matches `text` against a wildcard pattern once. Use [`Pattern`] to match
+/// the same pattern many times.
+pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
+    Pattern::new(pattern).matches(text)
+}
+
+/// Whether the value in `row` of a column mirror satisfies a criterion.
+/// `known` remembers the answer for each distinct text (0 not asked yet,
+/// 1 no, 2 yes), so a text that fills many rows is only examined once.
+fn row_matches(k: &Criteria, col: &Column, row: usize, known: &mut Vec<u8>, blank: bool) -> bool {
+    match col.kind(row) {
+        column::NUM => k.matches(&Value::Number(col.nums[row])),
+        column::EMPTY => blank,
+        column::TEXT => {
+            let id = col.text_id(row) as usize;
+            if known.len() <= id {
+                known.resize(col.dict.len(), 0);
+            }
+            if known[id] == 0 {
+                known[id] = if k.matches(&Value::Text(col.dict[id].clone())) {
+                    2
+                } else {
+                    1
+                };
+            }
+            known[id] == 2
+        }
+        _ => k.matches(&col.value(row)),
+    }
+}
+
+/// The range whose numbers a conditional aggregate adds up. A tall column
+/// is read through its mirror.
+pub(crate) struct Numbers<'a> {
+    grid: Grid,
+    mirror: Option<(&'a Column, usize)>,
+}
+
+impl<'a> Numbers<'a> {
+    pub fn new(c: &EvalCtx<'a>, op: &Operand) -> Numbers<'a> {
+        let grid = Grid::new(op);
+        let mirror = grid
+            .area()
+            .and_then(|a| c.column(&a, 1024))
+            .map(|(col, start, _)| (col, start));
+        Numbers { grid, mirror }
+    }
+
+    /// The number at a position: `Ok(None)` for anything that is not a
+    /// number, `Err` for an error value.
+    pub fn number(&self, c: &EvalCtx, r: usize, col: usize) -> Result<Option<f64>, ErrorKind> {
+        if let Some((mirror, start)) = self.mirror {
+            let row = start + r;
+            return match mirror.kind(row) {
+                column::NUM => Ok(Some(mirror.nums[row])),
+                column::ERR => Err(column::error_of(mirror.nums[row])),
+                _ => Ok(None),
+            };
+        }
+        match self.grid.get(c, r, col) {
+            Value::Number(x) => Ok(Some(*x)),
+            Value::Error(e) => Err(*e),
+            _ => Ok(None),
         }
     }
-    while p < pat.len() && pat[p] == P::Any {
-        p += 1;
-    }
-    p == pat.len()
 }
 
 /// One or more `(range, criteria)` pairs that must all hold at a position.
@@ -228,6 +361,9 @@ impl CriteriaSet {
     /// Calls `f(row, col)` for every position where all criteria hold.
     /// Only positions that can hold data are visited.
     pub fn for_each_match(&self, c: &EvalCtx, f: &mut dyn FnMut(usize, usize)) {
+        if self.cols == 1 && self.through_mirrors(c, f) {
+            return;
+        }
         for r in 0..self.rows {
             for col in 0..self.cols {
                 if self
@@ -240,6 +376,85 @@ impl CriteriaSet {
                 }
             }
         }
+    }
+
+    /// The same matching, done on the packed mirrors of the columns when
+    /// every range is one tall column. Returns false if that is not so.
+    fn through_mirrors(&self, c: &EvalCtx, f: &mut dyn FnMut(usize, usize)) -> bool {
+        let mut cols: Vec<(&Column, usize)> = Vec::with_capacity(self.grids.len());
+        for g in &self.grids {
+            let Some(a) = g.area() else { return false };
+            match c.column(&a, 1024) {
+                Some((col, start, _)) => cols.push((col, start)),
+                None => return false,
+            }
+        }
+        let blank: Vec<bool> = self
+            .crits
+            .iter()
+            .map(|k| k.matches(&Value::Empty))
+            .collect();
+        let mut known: Vec<Vec<u8>> = vec![Vec::new(); self.crits.len()];
+
+        // A criterion that asks for one particular text knows its rows
+        // already; the rarest such text leads, and the other criteria are
+        // only checked on its rows.
+        let mut lead: Option<(usize, Vec<u32>)> = None;
+        for (i, k) in self.crits.iter().enumerate() {
+            let Some(text) = k.wanted_text() else {
+                continue;
+            };
+            let (col, start) = cols[i];
+            if !col.has_text() {
+                // No text in the column at all: nothing can match.
+                return true;
+            }
+            let by = col.text_rows();
+            let (first, past) = (start as u32, (start + self.rows) as u32);
+            let mut rows: Vec<u32> = Vec::new();
+            let ids = by.ids_of(text);
+            for &id in ids {
+                let all = by.rows_of(id);
+                let lo = all.partition_point(|r| *r < first);
+                let hi = all.partition_point(|r| *r < past);
+                rows.extend_from_slice(&all[lo..hi]);
+            }
+            if ids.len() > 1 {
+                rows.sort_unstable();
+            }
+            if lead
+                .as_ref()
+                .is_none_or(|(_, best)| rows.len() < best.len())
+            {
+                lead = Some((i, rows));
+            }
+        }
+        match lead {
+            Some((li, rows)) => {
+                let lead_start = cols[li].1;
+                for row in rows {
+                    let at = row as usize - lead_start;
+                    let ok = self.crits.iter().enumerate().all(|(i, k)| {
+                        i == li
+                            || row_matches(k, cols[i].0, cols[i].1 + at, &mut known[i], blank[i])
+                    });
+                    if ok {
+                        f(at, 0);
+                    }
+                }
+            }
+            None => {
+                for at in 0..self.rows {
+                    let ok = self.crits.iter().enumerate().all(|(i, k)| {
+                        row_matches(k, cols[i].0, cols[i].1 + at, &mut known[i], blank[i])
+                    });
+                    if ok {
+                        f(at, 0);
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Positions past the stored cells are blank in every range. This is

@@ -15,19 +15,20 @@
 //! cells they do not name (`INDIRECT`, `OFFSET`, spilled arrays) need no
 //! special treatment.
 
-use std::cell::Cell as StdCell;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use crate::addr::{Area, SheetId, MAX_COLS, MAX_ROWS};
 use crate::ast::{Expr, Printer, SheetRef, StructuralEdit};
+use crate::bulk;
 use crate::deps::{CellKey, Deps};
 use crate::eval::EvalCtx;
 use crate::input::parse_literal;
 use crate::numfmt::{self, FormatKind, Formatted};
 use crate::parser::{parse_formula, ParseContext, ParseError};
-use crate::sheet::{Cell, Formula, Sheet, DIRTY, GHOST, IN_PROGRESS};
+use crate::sheet::{Cell, Formula, Sheet, DIRTY, GHOST, IN_PROGRESS, REG};
 use crate::style::{Style, StyleId, StylePool};
-use crate::util::{next_random, FxHashSet};
+use crate::util::{next_random, FxHashMap, FxHashSet};
 use crate::value::{ErrorKind, Value};
 
 /// A named formula, usually a named range.
@@ -111,6 +112,19 @@ const SNAPSHOT_LIMIT: usize = 12;
 const MAX_SPILL: usize = 2_000_000;
 /// Work allowed while tracing dependents before falling back to a full recalculation.
 const TRACE_BUDGET: usize = 30_000_000;
+/// A group with at least this many rows to recalculate uses all cores.
+const PARALLEL_ROWS: usize = 4096;
+/// The shortest run of filled-down formulas that is recalculated in bulk.
+const GROUP_MIN: u32 = 8;
+
+/// A group of filled-down formulas that reads a column, `drow` rows from
+/// each formula's own row.
+#[derive(Clone, Copy, Debug)]
+struct Reader {
+    sheet: SheetId,
+    group: usize,
+    drow: i32,
+}
 
 /// A spreadsheet document.
 pub struct Workbook {
@@ -124,8 +138,18 @@ pub struct Workbook {
     /// Cells changed since the last recalculation.
     seeds: Vec<CellKey>,
     all_dirty: bool,
+    /// For each column, the groups whose rows read it.
+    readers: FxHashMap<(SheetId, u32), Vec<Reader>>,
+    /// Formulas put since the last recalculation. They are neither in the
+    /// dependency index nor in a group until `regroup` settles them.
+    pending: Vec<CellKey>,
+    /// Every formula in the workbook is to be settled afresh.
+    all_pending: bool,
+    group_min: u32,
+    /// The formulas registered one by one, listed when a full recalculation needs them.
+    scalars: Option<Vec<CellKey>>,
     clock: Option<f64>,
-    rng: StdCell<u64>,
+    rng: AtomicU64,
     history: History,
     recording: bool,
     stats: RecalcStats,
@@ -192,8 +216,13 @@ impl Workbook {
             volatile: FxHashSet::default(),
             seeds: Vec::new(),
             all_dirty: false,
+            readers: FxHashMap::default(),
+            pending: Vec::new(),
+            all_pending: false,
+            group_min: GROUP_MIN,
+            scalars: None,
             clock: None,
-            rng: StdCell::new(0x2545_F491_4F6C_DD1D),
+            rng: AtomicU64::new(0x2545_F491_4F6C_DD1D),
             history: History::default(),
             recording: true,
             stats: RecalcStats::default(),
@@ -842,35 +871,27 @@ impl Workbook {
             self.detach(si, row, col);
             match content {
                 Content::Empty | Content::Value(Value::Empty) => {
-                    if let Some(c) = self.sheets[si].cell_mut(row, col) {
-                        c.value = Value::Empty;
-                    }
+                    self.sheets[si].write_existing(row, col, Value::Empty);
                 }
                 Content::Value(v) => {
                     let v = match v {
                         Value::Array(a) => a.get(0, 0).clone(),
                         v => v,
                     };
-                    self.sheets[si].cell_or_create(row, col).value = v;
+                    self.sheets[si].write(row, col, v);
                 }
                 Content::Formula(expr) => {
-                    let precedents = self.precedents_of(&expr, sid);
-                    let volatile = self.is_volatile(&expr, 0);
-                    for a in precedents.iter() {
-                        self.deps.add(a, key);
-                    }
-                    if volatile {
-                        self.volatile.insert(key);
-                    }
+                    // What it reads is worked out when it is next recalculated.
                     let c = self.sheets[si].cell_or_create(row, col);
                     c.formula = Some(Box::new(Formula {
                         expr,
-                        precedents,
-                        volatile,
+                        precedents: Box::new([]),
+                        volatile: false,
                         spill: None,
                         watch: None,
                         array: false,
                     }));
+                    self.pending.push(key);
                 }
             }
             self.seeds.push(key);
@@ -898,17 +919,39 @@ impl Workbook {
     fn detach(&mut self, si: usize, row: u32, col: u32) {
         let sid = self.sheets[si].id;
         let key = (sid, row, col);
+        let registered;
         let (was_ghost, formula) = {
-            let Some(cell) = self.sheets[si].cell_mut(row, col) else {
+            let sheet = &mut self.sheets[si];
+            let Some(cell) = sheet.cell_mut(row, col) else {
                 return;
             };
             let ghost = cell.flags & GHOST != 0;
-            if ghost {
-                cell.value = Value::Empty;
-            }
+            let was_dirty = cell.flags & DIRTY != 0;
+            registered = cell.flags & REG != 0;
             cell.flags = 0;
-            (ghost, cell.formula.take())
+            let formula = cell.formula.take();
+            if was_dirty {
+                sheet.count_dirty(col, -1);
+            }
+            if ghost {
+                sheet.write_existing(row, col, Value::Empty);
+            }
+            (ghost, formula)
         };
+        if formula.is_some() && !registered {
+            // Part of a group: the group is undone and its other cells are
+            // settled again at the next recalculation.
+            if let Some(g) = self.sheets[si].groups.at(row, col) {
+                if let Some(group) = self.remove_group(si, g) {
+                    self.pending
+                        .extend((group.r0..=group.r1).map(|r| (sid, r, group.col)));
+                }
+            }
+            return;
+        }
+        if formula.is_some() {
+            self.scalars = None;
+        }
         if was_ghost {
             if let Some((ar, ac)) = self.sheets[si].ghosts.remove(&(row, col)) {
                 // The array formula that owned this cell must notice the obstacle.
@@ -934,8 +977,8 @@ impl Workbook {
                         let (r, c) = (row + i, col + j);
                         if self.sheets[si].ghosts.get(&(r, c)) == Some(&(row, col)) {
                             self.sheets[si].ghosts.remove(&(r, c));
+                            self.sheets[si].write_existing(r, c, Value::Empty);
                             if let Some(cell) = self.sheets[si].cell_mut(r, c) {
-                                cell.value = Value::Empty;
                                 cell.flags &= !GHOST;
                             }
                             self.seeds.push((sid, r, c));
@@ -946,7 +989,7 @@ impl Workbook {
         }
     }
 
-    fn precedents_of(&self, expr: &Expr, own: SheetId) -> Box<[Area]> {
+    pub(crate) fn precedents_of(&self, expr: &Expr, own: SheetId) -> Box<[Area]> {
         let mut out: Vec<Area> = Vec::new();
         self.collect_precedents(expr, own, &mut out, 0);
         out.sort_unstable_by_key(|a| (a.sheet, a.r1, a.c1, a.r2, a.c2));
@@ -1005,52 +1048,31 @@ impl Workbook {
     pub(crate) fn rebuild(&mut self) {
         self.deps.clear();
         self.volatile.clear();
+        self.readers.clear();
         self.seeds.clear();
-        for si in 0..self.sheets.len() {
+        self.pending.clear();
+        self.scalars = None;
+        for sheet in &mut self.sheets {
             // Spilled values are derived data; drop them and let the recalculation restore them.
-            let sheet = &mut self.sheets[si];
             sheet.ghosts.clear();
+            sheet.groups.clear();
+            sheet.drop_mirrors();
+            sheet.dirty.clear();
+            sheet.dirty_total = 0;
             for line in &mut sheet.rows {
                 for cell in line {
                     if cell.flags & GHOST != 0 {
                         cell.value = Value::Empty;
                     }
                     cell.flags = 0;
-                }
-            }
-            let sid = self.sheets[si].id;
-            let mut found: Vec<(u32, u32, Box<[Area]>, bool)> = Vec::new();
-            for (r, line) in self.sheets[si].rows.iter().enumerate() {
-                for (c, cell) in line.iter().enumerate() {
-                    if let Some(f) = &cell.formula {
-                        found.push((
-                            r as u32,
-                            c as u32,
-                            self.precedents_of(&f.expr, sid),
-                            self.is_volatile(&f.expr, 0),
-                        ));
+                    if let Some(f) = cell.formula.as_mut() {
+                        f.spill = None;
+                        f.watch = None;
                     }
                 }
             }
-            for (r, c, precedents, volatile) in found {
-                let key = (sid, r, c);
-                for a in precedents.iter() {
-                    self.deps.add(a, key);
-                }
-                if volatile {
-                    self.volatile.insert(key);
-                }
-                if let Some(f) = self.sheets[si]
-                    .cell_mut(r, c)
-                    .and_then(|cell| cell.formula.as_mut())
-                {
-                    f.precedents = precedents;
-                    f.volatile = volatile;
-                    f.spill = None;
-                    f.watch = None;
-                }
-            }
         }
+        self.all_pending = true;
         self.all_dirty = true;
     }
 
@@ -1065,46 +1087,371 @@ impl Workbook {
         self.sheets[si].cell_mut(key.1, key.2)
     }
 
+    /// The group a cell belongs to, as (position of its sheet, group).
+    fn group_of(&self, key: CellKey) -> Option<(usize, usize)> {
+        let si = self.index_of(key.0)?;
+        self.sheets[si].groups.at(key.1, key.2).map(|g| (si, g))
+    }
+
+    /// True when the two cells are recalculated as one: the same cell, or
+    /// two cells of one group.
+    fn same_node(&self, a: CellKey, b: CellKey) -> bool {
+        a == b
+            || (a.0 == b.0
+                && a.2 == b.2
+                && self
+                    .group_of(a)
+                    .is_some_and(|g| Some(g) == self.group_of(b)))
+    }
+
     fn is_dirty(&self, key: CellKey) -> bool {
-        self.cell_at(key).is_some_and(|c| c.flags & DIRTY != 0)
+        let Some(s) = self.sheet_by_id(key.0) else {
+            return false;
+        };
+        s.cell(key.1, key.2).is_some_and(|c| c.flags & DIRTY != 0)
+            || (!s.groups.waiting.is_empty() && s.groups.is_waiting(key.1, key.2))
     }
 
     fn in_progress(&self, key: CellKey) -> bool {
-        self.cell_at(key)
+        let Some(s) = self.sheet_by_id(key.0) else {
+            return false;
+        };
+        s.cell(key.1, key.2)
             .is_some_and(|c| c.flags & IN_PROGRESS != 0)
+            || s.groups
+                .at(key.1, key.2)
+                .and_then(|g| s.groups.get(g))
+                .is_some_and(|g| g.in_progress)
     }
 
     /// Flags a formula cell as dirty. Returns false if it already was, or is not a formula.
     fn flag_dirty(&mut self, key: CellKey) -> bool {
-        match self.cell_at_mut(key) {
-            Some(c) if c.formula.is_some() && c.flags & DIRTY == 0 => {
-                c.flags |= DIRTY;
-                true
-            }
-            _ => false,
+        match self.index_of(key.0) {
+            Some(si) => self.sheets[si].flag_dirty(key.1, key.2),
+            None => false,
         }
     }
 
-    fn mark_all_dirty(&mut self, order: &mut Vec<CellKey>) {
-        for s in &mut self.sheets {
-            let sid = s.id;
-            for (r, line) in s.rows.iter_mut().enumerate() {
-                for (c, cell) in line.iter_mut().enumerate() {
-                    if cell.formula.is_some() {
-                        cell.flags = (cell.flags | DIRTY) & !IN_PROGRESS;
-                        order.push((sid, r as u32, c as u32));
-                    }
+    // ---- formulas, registered one by one or gathered into groups -------------
+
+    /// True for a formula that is neither registered on its own nor part of
+    /// a group: one that was put since the last recalculation.
+    fn is_unsettled(&self, si: usize, row: u32, col: u32) -> bool {
+        let s = &self.sheets[si];
+        match s.cell(row, col) {
+            Some(c) => c.formula.is_some() && c.flags & REG == 0 && s.groups.at(row, col).is_none(),
+            None => false,
+        }
+    }
+
+    /// Enters a formula in the dependency index as a cell of its own.
+    fn register(&mut self, si: usize, row: u32, col: u32) {
+        let sid = self.sheets[si].id;
+        let key = (sid, row, col);
+        let Some(f) = self.sheets[si]
+            .cell(row, col)
+            .and_then(|c| c.formula.as_ref())
+        else {
+            return;
+        };
+        let precedents = self.precedents_of(&f.expr, sid);
+        let volatile = self.is_volatile(&f.expr, 0);
+        for a in precedents.iter() {
+            self.deps.add(a, key);
+        }
+        if volatile {
+            self.volatile.insert(key);
+        }
+        if let Some(cell) = self.sheets[si].cell_mut(row, col) {
+            cell.flags |= REG;
+            if let Some(f) = cell.formula.as_mut() {
+                f.precedents = precedents;
+                f.volatile = volatile;
+            }
+        }
+        self.scalars = None;
+    }
+
+    /// Takes a formula registered on its own out of the dependency index.
+    fn deregister(&mut self, si: usize, row: u32, col: u32) {
+        let key = (self.sheets[si].id, row, col);
+        let Some(cell) = self.sheets[si].cell_mut(row, col) else {
+            return;
+        };
+        if cell.flags & REG == 0 {
+            return;
+        }
+        cell.flags &= !REG;
+        let Some(f) = cell.formula.as_mut() else {
+            return;
+        };
+        let precedents = std::mem::take(&mut f.precedents);
+        let volatile = std::mem::replace(&mut f.volatile, false);
+        for a in precedents.iter() {
+            self.deps.remove(a, key);
+        }
+        if volatile {
+            self.volatile.remove(&key);
+        }
+        self.scalars = None;
+    }
+
+    /// The run of cells around `(row, col)` whose formulas are one formula filled down.
+    fn run_of(&self, si: usize, row: u32, col: u32) -> (u32, u32) {
+        let s = &self.sheets[si];
+        let expr = |r: u32| {
+            s.cell(r, col)
+                .and_then(|c| c.formula.as_ref())
+                .map(|f| &f.expr)
+        };
+        let (mut top, mut bottom) = (row, row);
+        while top > 0 {
+            match (expr(top - 1), expr(top)) {
+                (Some(a), Some(b)) if bulk::same_shape(a, top - 1, b, top) => {
+                    // A group above is the same formula all the way up.
+                    top = match s.groups.at(top - 1, col).and_then(|g| s.groups.get(g)) {
+                        Some(g) => g.r0,
+                        None => top - 1,
+                    };
+                }
+                _ => break,
+            }
+        }
+        while let (Some(a), Some(b)) = (expr(bottom), expr(bottom + 1)) {
+            if !bulk::same_shape(a, bottom, b, bottom + 1) {
+                break;
+            }
+            bottom = match s.groups.at(bottom + 1, col).and_then(|g| s.groups.get(g)) {
+                Some(g) => g.r1,
+                None => bottom + 1,
+            };
+        }
+        (top, bottom)
+    }
+
+    /// Makes rows `top..=bottom` of a column into a group that runs `prog`.
+    fn form_group(
+        &mut self,
+        si: usize,
+        col: u32,
+        top: u32,
+        bottom: u32,
+        prog: bulk::Program,
+    ) -> bool {
+        let sid = self.sheets[si].id;
+        // A formula that spills, or wants to, is not part of any group.
+        for r in top..=bottom {
+            let spills = self.sheets[si]
+                .cell(r, col)
+                .and_then(|c| c.formula.as_ref())
+                .is_none_or(|f| f.spill.is_some() || f.watch.is_some());
+            if spills {
+                return false;
+            }
+        }
+        // Take the cells over from the groups they are in and from the index.
+        for id in self.sheets[si].groups.in_rows(col, top, bottom) {
+            self.remove_group(si, id);
+        }
+        for r in top..=bottom {
+            self.deregister(si, r, col);
+        }
+        let prog = Arc::new(prog);
+        for a in &prog.fixed_areas {
+            self.deps.add(a, (sid, top, col));
+        }
+        let id = self.sheets[si].groups.add(bulk::Group {
+            col,
+            r0: top,
+            r1: bottom,
+            prog: prog.clone(),
+            dirty: None,
+            in_progress: false,
+            queued: false,
+        });
+        for s in &prog.reads {
+            self.readers
+                .entry((s.sheet, s.col))
+                .or_default()
+                .push(Reader {
+                    sheet: sid,
+                    group: id,
+                    drow: s.drow,
+                });
+        }
+        true
+    }
+
+    /// Forgets a group. Its cells are left as formulas that are neither
+    /// registered nor grouped; the caller decides what becomes of them.
+    fn remove_group(&mut self, si: usize, id: usize) -> Option<bulk::Group> {
+        let sid = self.sheets[si].id;
+        let group = self.sheets[si].groups.remove(id)?;
+        for a in &group.prog.fixed_areas {
+            self.deps.remove(a, (sid, group.r0, group.col));
+        }
+        for s in &group.prog.reads {
+            if let Some(list) = self.readers.get_mut(&(s.sheet, s.col)) {
+                list.retain(|r| !(r.sheet == sid && r.group == id));
+                if list.is_empty() {
+                    self.readers.remove(&(s.sheet, s.col));
+                }
+            }
+        }
+        Some(group)
+    }
+
+    /// Turns a group back into single formulas. The rows that were waiting
+    /// to be recalculated are flagged and appended to `order`.
+    fn dissolve_group(&mut self, si: usize, id: usize, order: &mut Vec<CellKey>) {
+        let sid = self.sheets[si].id;
+        let Some(group) = self.remove_group(si, id) else {
+            return;
+        };
+        for r in group.r0..=group.r1 {
+            self.register(si, r, group.col);
+        }
+        if let Some((lo, hi)) = group.dirty {
+            for r in lo..=hi {
+                let key = (sid, r, group.col);
+                if self.flag_dirty(key) {
+                    order.push(key);
                 }
             }
         }
     }
 
-    /// Flags every formula downstream of `seeds`, appending them to
-    /// `order` breadth-first. Returns false if the trace was abandoned.
+    /// Settles the formulas put since the last recalculation: runs of
+    /// filled-down formulas become groups, the rest are registered singly.
+    fn regroup(&mut self) {
+        let keys: Vec<CellKey> = if self.all_pending {
+            self.pending.clear();
+            let mut all = Vec::new();
+            for s in &self.sheets {
+                for (r, line) in s.rows.iter().enumerate() {
+                    for (c, cell) in line.iter().enumerate() {
+                        if cell.formula.is_some() {
+                            all.push((s.id, r as u32, c as u32));
+                        }
+                    }
+                }
+            }
+            all
+        } else {
+            std::mem::take(&mut self.pending)
+        };
+        self.all_pending = false;
+        for (sid, row, col) in keys {
+            let Some(si) = self.index_of(sid) else {
+                continue;
+            };
+            if !self.is_unsettled(si, row, col) {
+                continue;
+            }
+            let prog = if self.group_min == 0 {
+                None
+            } else {
+                self.sheets[si]
+                    .cell(row, col)
+                    .and_then(|c| c.formula.as_ref())
+                    .and_then(|f| bulk::compile(self, &f.expr, sid, row, col))
+            };
+            let Some(prog) = prog else {
+                self.register(si, row, col);
+                continue;
+            };
+            let (top, bottom) = self.run_of(si, row, col);
+            if bottom - top + 1 >= self.group_min && self.form_group(si, col, top, bottom, prog) {
+                continue;
+            }
+            // Too short a run: settle all of it now, so that it is not walked
+            // again for each of its cells.
+            for r in top..=bottom {
+                if self.is_unsettled(si, r, col) {
+                    self.register(si, r, col);
+                }
+            }
+        }
+    }
+
+    // ---- finding what an edit affects -----------------------------------------
+
+    /// A formula found to read something that changed: a single formula is
+    /// flagged and queued so that its own readers are found in turn; a
+    /// group, which is entered in the index for what all its rows read,
+    /// waits as a whole.
+    fn reach(
+        &mut self,
+        d: CellKey,
+        order: &mut Vec<CellKey>,
+        queue: &mut Vec<CellKey>,
+        groups: &mut Vec<(usize, usize)>,
+    ) {
+        if let Some((si, g)) = self.group_of(d) {
+            self.widen(si, g, 0, u32::MAX, groups);
+        } else if self.flag_dirty(d) {
+            order.push(d);
+            queue.push(d);
+        }
+    }
+
+    /// Adds rows to those of a group that wait to be recalculated, and
+    /// queues the group if that changed anything.
+    fn widen(&mut self, si: usize, g: usize, lo: u32, hi: u32, groups: &mut Vec<(usize, usize)>) {
+        let all = &mut self.sheets[si].groups;
+        if all.mark(g, lo, hi) {
+            if let Some(group) = all.get_mut(g) {
+                if !group.queued {
+                    group.queued = true;
+                    groups.push((si, g));
+                }
+            }
+        }
+    }
+
+    fn mark_all_dirty(&mut self, order: &mut Vec<CellKey>) {
+        if self.scalars.is_none() {
+            let mut list = Vec::new();
+            for s in &self.sheets {
+                for (r, line) in s.rows.iter().enumerate() {
+                    for (c, cell) in line.iter().enumerate() {
+                        if cell.flags & REG != 0 {
+                            list.push((s.id, r as u32, c as u32));
+                        }
+                    }
+                }
+            }
+            self.scalars = Some(list);
+        }
+        let list = self.scalars.take().unwrap_or_default();
+        for &key in &list {
+            self.flag_dirty(key);
+            if let Some(c) = self.cell_at_mut(key) {
+                c.flags &= !IN_PROGRESS;
+            }
+            order.push(key);
+        }
+        self.scalars = Some(list);
+        for s in &mut self.sheets {
+            let ids: Vec<usize> = (0..).take_while(|i| *i < s.groups.count()).collect();
+            for id in ids {
+                s.groups.mark(id, 0, u32::MAX);
+            }
+        }
+    }
+
+    /// Flags every formula downstream of `seeds`: single formulas are
+    /// flagged and appended to `order` breadth-first, groups get a span of
+    /// waiting rows. Returns false if the trace was abandoned.
     fn mark_dirty(&mut self, seeds: &[CellKey], order: &mut Vec<CellKey>) -> bool {
         let mut queue: Vec<CellKey> = Vec::with_capacity(seeds.len());
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        let mut done = vec![false; self.deps.range_count()];
         for &k in seeds {
-            if self.flag_dirty(k) {
+            if let Some((si, g)) = self.group_of(k) {
+                // One of the group's own cells was put: that row.
+                self.widen(si, g, k.1, k.1, &mut groups);
+            } else if self.flag_dirty(k) {
                 order.push(k);
             }
             queue.push(k);
@@ -1113,33 +1460,83 @@ impl Workbook {
         let mut work = 0usize;
         let mut head = 0usize;
         let mut found: Vec<CellKey> = Vec::new();
-        while head < queue.len() {
-            let k = queue[head];
-            head += 1;
-            work += per_lookup;
-            if work > TRACE_BUDGET {
-                return false;
-            }
-            self.deps.for_each_dependent(k, &mut |d| found.push(d));
-            // The cells an array formula spills into change when it does.
-            if let Some((rows, cols)) = self
-                .cell_at(k)
-                .and_then(|c| c.formula.as_ref())
-                .and_then(|f| f.spill)
-            {
-                for i in 0..rows {
-                    for j in 0..cols {
-                        if i != 0 || j != 0 {
-                            queue.push((k.0, k.1 + i, k.2 + j));
+        let mut rows: Vec<(SheetId, usize, u32, u32)> = Vec::new();
+        loop {
+            while head < queue.len() {
+                let k = queue[head];
+                head += 1;
+                work += per_lookup;
+                if work > TRACE_BUDGET {
+                    return false;
+                }
+                self.deps
+                    .for_each_dependent(k, &mut done, &mut |d| found.push(d));
+                // The cells an array formula spills into change when it does.
+                if let Some((rows, cols)) = self
+                    .cell_at(k)
+                    .and_then(|c| c.formula.as_ref())
+                    .and_then(|f| f.spill)
+                {
+                    for i in 0..rows {
+                        for j in 0..cols {
+                            if i != 0 || j != 0 {
+                                queue.push((k.0, k.1 + i, k.2 + j));
+                            }
                         }
                     }
                 }
-            }
-            for d in found.drain(..) {
-                if self.flag_dirty(d) {
-                    order.push(d);
-                    queue.push(d);
+                // The groups whose rows read this cell.
+                if let Some(readers) = self.readers.get(&(k.0, k.2)) {
+                    for r in readers {
+                        let row = k.1 as i64 - r.drow as i64;
+                        if row >= 0 {
+                            rows.push((r.sheet, r.group, row as u32, row as u32));
+                        }
+                    }
                 }
+                for (sheet, g, lo, hi) in rows.drain(..) {
+                    if let Some(si) = self.index_of(sheet) {
+                        self.widen(si, g, lo, hi, &mut groups);
+                    }
+                }
+                for d in found.drain(..) {
+                    self.reach(d, order, &mut queue, &mut groups);
+                }
+            }
+            // A group whose waiting rows grew: whatever reads those rows.
+            let Some((si, g)) = groups.pop() else {
+                break;
+            };
+            let sid = self.sheets[si].id;
+            let Some(group) = self.sheets[si].groups.get_mut(g) else {
+                continue;
+            };
+            group.queued = false;
+            let Some((lo, hi)) = group.dirty else {
+                continue;
+            };
+            let col = group.col;
+            work += per_lookup + (hi - lo) as usize / 16;
+            if work > TRACE_BUDGET {
+                return false;
+            }
+            if let Some(readers) = self.readers.get(&(sid, col)) {
+                for r in readers {
+                    let (a, b) = (lo as i64 - r.drow as i64, hi as i64 - r.drow as i64);
+                    if b >= 0 {
+                        rows.push((r.sheet, r.group, a.max(0) as u32, b as u32));
+                    }
+                }
+            }
+            for (sheet, reader, a, b) in rows.drain(..) {
+                if let Some(sj) = self.index_of(sheet) {
+                    self.widen(sj, reader, a, b, &mut groups);
+                }
+            }
+            self.deps
+                .for_each_dependent_in(sid, col, lo, hi, &mut done, &mut |d| found.push(d));
+            for d in found.drain(..) {
+                self.reach(d, order, &mut queue, &mut groups);
             }
         }
         true
@@ -1147,6 +1544,7 @@ impl Workbook {
 
     /// Brings every formula up to date with the edits made since the last call.
     pub fn recalc(&mut self) {
+        self.regroup();
         let mut order: Vec<CellKey> = Vec::new();
         let mut full = self.all_dirty;
         if !full {
@@ -1162,8 +1560,22 @@ impl Workbook {
         }
         self.all_dirty = false;
         self.seeds.clear();
-        let dirty = order.len();
-        let evaluated = self.run(order);
+        // Groups go first: they are quick, and other formulas tend to read them.
+        let mut first: Vec<CellKey> = Vec::new();
+        let mut rows = 0usize;
+        for s in &self.sheets {
+            for &g in &s.groups.waiting {
+                if let Some((group, (lo, hi))) =
+                    s.groups.get(g).and_then(|g| g.dirty.map(|d| (g, d)))
+                {
+                    first.push((s.id, lo, group.col));
+                    rows += (hi - lo) as usize + 1;
+                }
+            }
+        }
+        let dirty = order.len() + rows;
+        first.append(&mut order);
+        let evaluated = self.run(first);
         self.stats = RecalcStats {
             dirty,
             evaluated,
@@ -1182,6 +1594,22 @@ impl Workbook {
         self.stats
     }
 
+    /// The shortest run of filled-down formulas that is recalculated in
+    /// bulk rather than cell by cell; 0 turns bulk recalculation off. The
+    /// results are the same either way.
+    pub fn set_group_min(&mut self, rows: u32) {
+        if rows != self.group_min {
+            self.group_min = rows;
+            self.rebuild();
+        }
+    }
+
+    /// How many formulas are part of a group that is recalculated in bulk.
+    pub fn grouped_formulas(&mut self) -> usize {
+        self.regroup();
+        self.sheets.iter().map(|s| s.groups.rows()).sum()
+    }
+
     fn eval_cell(&self, key: CellKey) -> (Value, Vec<CellKey>, bool) {
         let (sid, row, col) = key;
         let Some(expr) = self
@@ -1198,8 +1626,248 @@ impl Workbook {
         (value, ctx.blocked.into_inner(), array)
     }
 
+    /// Lists what in a block of cells still waits to be recalculated: single
+    /// formulas, spilled values whose formula waits, and groups other than
+    /// `except`.
+    #[allow(clippy::too_many_arguments)]
+    fn waiting_cells(
+        &self,
+        sheet: SheetId,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        except: (usize, usize),
+        out: &mut Vec<CellKey>,
+    ) {
+        let Some(sj) = self.index_of(sheet) else {
+            return;
+        };
+        let s = &self.sheets[sj];
+        if s.dirty_total != 0 {
+            let last_row = r2.min(s.stored_rows().saturating_sub(1));
+            for c in c1..=c2.min((s.dirty.len() as u32).saturating_sub(1)) {
+                if s.dirty_in(c) == 0 {
+                    continue;
+                }
+                for r in r1..=last_row {
+                    if s.cell(r, c).is_some_and(|cell| cell.flags & DIRTY != 0) {
+                        out.push((sheet, r, c));
+                    }
+                }
+            }
+            for (&(r, c), &(ar, ac)) in &s.ghosts {
+                if r >= r1
+                    && r <= r2
+                    && c >= c1
+                    && c <= c2
+                    && s.cell(ar, ac).is_some_and(|a| a.flags & DIRTY != 0)
+                {
+                    out.push((sheet, ar, ac));
+                }
+            }
+        }
+        for &g in &s.groups.waiting {
+            if (sj, g) == except {
+                continue;
+            }
+            if let Some((group, (lo, hi))) = s.groups.get(g).and_then(|g| g.dirty.map(|d| (g, d))) {
+                if group.col >= c1 && group.col <= c2 && lo <= r2 && r1 <= hi {
+                    out.push((sheet, lo.max(r1), group.col));
+                }
+            }
+        }
+    }
+
+    /// Recalculates the waiting rows of a group in bulk. `Err` lists what
+    /// has to be recalculated first. A group whose formula turns out to
+    /// need something a program cannot do is dissolved into single
+    /// formulas, which the caller then finds waiting.
+    fn run_group(
+        &mut self,
+        si: usize,
+        g: usize,
+        order: &mut Vec<CellKey>,
+    ) -> Result<usize, Vec<CellKey>> {
+        let sid = self.sheets[si].id;
+        let Some((col, r0, prog, (lo, hi))) = self.sheets[si].groups.get(g).and_then(|group| {
+            group
+                .dirty
+                .map(|d| (group.col, group.r0, group.prog.clone(), d))
+        }) else {
+            return Ok(0);
+        };
+        // Whatever the rows read has to be up to date first.
+        let mut blocked = Vec::new();
+        for s in &prog.reads {
+            let (a, mut b) = (lo as i64 + s.drow as i64, hi as i64 + s.drow as i64);
+            if s.sheet == sid && s.col == col {
+                // The group's own rows are written as the run goes; only
+                // what lies above the group has to be ready.
+                b = b.min(r0 as i64 - 1);
+            }
+            let a = a.max(0);
+            if a <= b {
+                self.waiting_cells(
+                    s.sheet,
+                    a as u32,
+                    s.col,
+                    b as u32,
+                    s.col,
+                    (si, g),
+                    &mut blocked,
+                );
+            }
+        }
+        for a in &prog.fixed_areas {
+            self.waiting_cells(a.sheet, a.r1, a.c1, a.r2, a.c2, (si, g), &mut blocked);
+        }
+        if !blocked.is_empty() {
+            return Err(blocked);
+        }
+        // The parts of the formula that are the same for every row.
+        let mut fixed = Vec::with_capacity(prog.fixed.len());
+        let mut plain = true;
+        {
+            let mut ctx = EvalCtx::new(self, sid, lo, col);
+            for e in &prog.fixed {
+                let v = ctx.eval_value(e);
+                plain &= !matches!(v, Value::Array(_));
+                fixed.push(v);
+            }
+            plain &= !ctx.array_used.get();
+            blocked = ctx.blocked.into_inner();
+        }
+        blocked.retain(|b| self.is_dirty(*b));
+        if !blocked.is_empty() {
+            return Err(blocked);
+        }
+        if !plain {
+            self.dissolve_group(si, g, order);
+            return Ok(0);
+        }
+        let rows = (hi - lo) as usize + 1;
+        let results: Result<Vec<bulk::Block>, bulk::Bail> = {
+            let cols = prog
+                .sources
+                .iter()
+                .map(|s| match self.sheet_by_id(s.sheet) {
+                    Some(sheet) => sheet.column(s.col),
+                    None => Arc::new(crate::column::Column::default()),
+                })
+                .collect();
+            let run = bulk::Run {
+                wb: self,
+                prog: &prog,
+                sheet: sid,
+                col,
+                cols,
+                fixed,
+            };
+            if prog.chain {
+                bulk::compute_chain(&run, lo as usize, hi as usize)
+            } else {
+                // Rows that each do a lot of work are handed out a few at a time.
+                let share = rows
+                    .div_ceil(4 * crate::pool::width())
+                    .clamp(1, crate::column::BLOCK);
+                let spans = if prog.heavy {
+                    bulk::pieces(lo as usize, hi as usize, share)
+                } else {
+                    bulk::blocks(lo as usize, hi as usize)
+                };
+                let mut slots: Vec<Option<Result<bulk::Block, bulk::Bail>>> =
+                    (0..spans.len()).map(|_| None).collect();
+                let work = |(slot, (first, n)): (
+                    &mut Option<Result<bulk::Block, bulk::Bail>>,
+                    (usize, usize),
+                )| {
+                    *slot = Some(bulk::compute_block(&run, first, n));
+                };
+                let items: Vec<_> = slots.iter_mut().zip(spans.iter().copied()).collect();
+                if rows >= PARALLEL_ROWS || (prog.heavy && rows >= 16) {
+                    crate::pool::for_each(items, work);
+                } else {
+                    items.into_iter().for_each(work);
+                }
+                slots
+                    .into_iter()
+                    .map(|s| s.unwrap_or(Err(bulk::Bail)))
+                    .collect()
+            }
+        };
+        let Ok(blocks) = results else {
+            self.dissolve_group(si, g, order);
+            return Ok(0);
+        };
+        self.store_group(si, col, lo, hi, blocks);
+        self.sheets[si].groups.settle(g);
+        Ok(rows)
+    }
+
+    /// Puts the results of a group's run into its cells and into the mirror
+    /// of its column.
+    fn store_group(&mut self, si: usize, col: u32, lo: u32, hi: u32, blocks: Vec<bulk::Block>) {
+        let sheet = &mut self.sheets[si];
+        if let Some(mut mirror) = sheet.take_column(col) {
+            if blocks.iter().all(|b| matches!(b, bulk::Block::Num(_))) {
+                mirror.reserve_rows(hi as usize + 1);
+                let mut at = lo as usize;
+                for b in &blocks {
+                    if let bulk::Block::Num(v) = b {
+                        mirror.set_numbers(at, v);
+                        at += v.len();
+                    }
+                }
+                sheet.set_column(col, mirror);
+            }
+            // A mirror of text is not kept up: the next reader builds a new one.
+        }
+        let c = col as usize;
+        let mut rest = &mut sheet.rows[lo as usize..=hi as usize];
+        let mut items: Vec<(&mut [Vec<Cell>], bulk::Block)> = Vec::with_capacity(blocks.len());
+        for b in blocks {
+            let (head, tail) = rest.split_at_mut(b.len());
+            rest = tail;
+            items.push((head, b));
+        }
+        let write = |(lines, block): (&mut [Vec<Cell>], bulk::Block)| match block {
+            bulk::Block::Num(v) => {
+                for (line, x) in lines.iter_mut().zip(v) {
+                    if let Some(cell) = line.get_mut(c) {
+                        cell.value = Value::Number(x);
+                    }
+                }
+            }
+            bulk::Block::Any(v) => {
+                for (line, x) in lines.iter_mut().zip(v) {
+                    if let Some(cell) = line.get_mut(c) {
+                        cell.value = x;
+                    }
+                }
+            }
+            bulk::Block::Text(t) => {
+                for (i, line) in lines.iter_mut().enumerate() {
+                    if let Some(cell) = line.get_mut(c) {
+                        let s = t.get(i);
+                        // Text that did not change keeps the string it has.
+                        if !matches!(&cell.value, Value::Text(old) if **old == *s) {
+                            cell.value = Value::text(s);
+                        }
+                    }
+                }
+            }
+        };
+        if (hi - lo) as usize + 1 >= PARALLEL_ROWS {
+            crate::pool::for_each(items, write);
+        } else {
+            items.into_iter().for_each(write);
+        }
+    }
+
     fn run(&mut self, mut order: Vec<CellKey>) -> usize {
         let mut evaluated = 0usize;
+        let mut steps = 0usize;
         let limit = order.len().saturating_mul(40).saturating_add(100_000);
         let mut stack: Vec<CellKey> = Vec::new();
         let mut i = 0usize;
@@ -1215,42 +1883,77 @@ impl Workbook {
                     stack.pop();
                     continue;
                 }
-                evaluated += 1;
-                if evaluated > limit {
+                steps += 1;
+                if steps > limit {
                     break 'outer;
                 }
-                let (value, mut blocked, array) = self.eval_cell(key);
-                blocked.retain(|b| self.is_dirty(*b));
-                if blocked.is_empty() {
-                    stack.pop();
-                    if let Some(f) = self.cell_at_mut(key).and_then(|c| c.formula.as_mut()) {
-                        f.array = array;
+                let blocked = if let Some((si, g)) = self.group_of(key) {
+                    match self.run_group(si, g, &mut order) {
+                        Ok(rows) => {
+                            evaluated += rows;
+                            continue;
+                        }
+                        Err(mut blocked) => {
+                            blocked.retain(|b| self.is_dirty(*b));
+                            if blocked.is_empty() {
+                                continue;
+                            }
+                            if let Some(group) = self.sheets[si].groups.get_mut(g) {
+                                group.in_progress = true;
+                            }
+                            blocked
+                        }
                     }
-                    self.store(key, value, &mut order);
-                    continue;
-                }
-                if let Some(c) = self.cell_at_mut(key) {
-                    c.flags |= IN_PROGRESS;
-                }
+                } else {
+                    evaluated += 1;
+                    let (value, mut blocked, array) = self.eval_cell(key);
+                    blocked.retain(|b| self.is_dirty(*b));
+                    if blocked.is_empty() {
+                        stack.pop();
+                        if let Some(f) = self.cell_at_mut(key).and_then(|c| c.formula.as_mut()) {
+                            f.array = array;
+                        }
+                        self.store(key, value, &mut order);
+                        continue;
+                    }
+                    if let Some(c) = self.cell_at_mut(key) {
+                        c.flags |= IN_PROGRESS;
+                    }
+                    blocked
+                };
                 let cycle = blocked
                     .iter()
                     .copied()
-                    .find(|b| *b == key || self.in_progress(*b));
+                    .find(|b| self.same_node(*b, key) || self.in_progress(*b));
                 match cycle {
                     Some(start) => {
                         // Everything from `start` up to here is waiting on itself.
                         let pos = stack
                             .iter()
-                            .rposition(|k| *k == start)
+                            .rposition(|k| self.same_node(*k, start))
                             .unwrap_or(stack.len() - 1);
                         let tail: Vec<CellKey> = stack.drain(pos..).collect();
+                        let grouped = tail.iter().any(|k| self.group_of(*k).is_some());
                         for k in tail {
-                            if self.in_progress(k) {
-                                self.store(k, Value::Error(ErrorKind::Circ), &mut order);
+                            if let Some((si, g)) = self.group_of(k) {
+                                // A group waits on itself as a whole even
+                                // where its cells, taken singly, do not.
+                                self.dissolve_group(si, g, &mut order);
+                            } else if self.in_progress(k) {
+                                if grouped {
+                                    // Tried again once the groups in the loop are single cells.
+                                    if let Some(c) = self.cell_at_mut(k) {
+                                        c.flags &= !IN_PROGRESS;
+                                    }
+                                    order.push(k);
+                                } else {
+                                    self.store(k, Value::Error(ErrorKind::Circ), &mut order);
+                                }
                             }
                         }
                     }
                     None => {
+                        let mut blocked = blocked;
                         blocked.sort_unstable();
                         blocked.dedup();
                         stack.extend(blocked);
@@ -1259,7 +1962,7 @@ impl Workbook {
             }
         }
         // Only reached with cells still dirty if the safety limit tripped.
-        if evaluated > limit {
+        if steps > limit {
             let leftovers: Vec<CellKey> = order
                 .iter()
                 .chain(stack.iter())
@@ -1267,9 +1970,19 @@ impl Workbook {
                 .filter(|k| self.is_dirty(*k))
                 .collect();
             for k in leftovers {
-                if let Some(c) = self.cell_at_mut(k) {
-                    c.value = Value::Error(ErrorKind::Circ);
-                    c.flags &= !(DIRTY | IN_PROGRESS);
+                if let Some((si, g)) = self.group_of(k) {
+                    self.dissolve_group(si, g, &mut order);
+                }
+            }
+            let leftovers: Vec<CellKey> = order
+                .iter()
+                .copied()
+                .filter(|k| self.is_dirty(*k))
+                .collect();
+            for k in leftovers {
+                if let Some(si) = self.index_of(k.0) {
+                    self.sheets[si].write_existing(k.1, k.2, Value::Error(ErrorKind::Circ));
+                    self.sheets[si].settle_flags(k.1, k.2);
                 }
             }
         }
@@ -1338,11 +2051,11 @@ impl Workbook {
                             let (r, c) = (row + i, col + j);
                             let cell = self.sheets[si].cell_or_create(r, c);
                             let was_ghost = cell.flags & GHOST != 0;
+                            cell.flags |= GHOST;
                             if !was_ghost || cell.value != v {
-                                cell.value = v;
+                                self.sheets[si].write(r, c, v);
                                 changed.push((sid, r, c));
                             }
-                            cell.flags |= GHOST;
                             if !was_ghost {
                                 self.sheets[si].ghosts.insert((r, c), (row, col));
                             }
@@ -1370,8 +2083,8 @@ impl Workbook {
                     let (r, c) = (row + i, col + j);
                     if self.sheets[si].ghosts.get(&(r, c)) == Some(&(row, col)) {
                         self.sheets[si].ghosts.remove(&(r, c));
+                        self.sheets[si].write_existing(r, c, Value::Empty);
                         if let Some(cell) = self.sheets[si].cell_mut(r, c) {
-                            cell.value = Value::Empty;
                             cell.flags &= !GHOST;
                         }
                         changed.push((sid, r, c));
@@ -1387,13 +2100,12 @@ impl Workbook {
                 self.deps.add(&w, key);
             }
         }
-        if let Some(cell) = self.sheets[si].cell_mut(row, col) {
-            cell.value = scalar;
-            cell.flags &= !(DIRTY | IN_PROGRESS);
-            if let Some(f) = cell.formula.as_mut() {
-                f.spill = new_spill;
-                f.watch = new_watch;
-            }
+        let sheet = &mut self.sheets[si];
+        sheet.write_existing(row, col, scalar);
+        sheet.settle_flags(row, col);
+        if let Some(f) = sheet.cell_mut(row, col).and_then(|c| c.formula.as_mut()) {
+            f.spill = new_spill;
+            f.watch = new_watch;
         }
         if !changed.is_empty() {
             self.mark_dirty(&changed, order);
@@ -1420,7 +2132,8 @@ impl Workbook {
 
     /// Seeds the generator behind `RAND`.
     pub fn seed_random(&mut self, seed: u64) {
-        self.rng.set(seed | 1);
+        self.rng
+            .store(seed | 1, std::sync::atomic::Ordering::Relaxed);
     }
 
     // ---- inserting and deleting rows and columns -------------------------
@@ -1475,6 +2188,7 @@ impl Workbook {
 
         let sheet = &mut self.sheets[si];
         sheet.trim();
+        sheet.drop_mirrors();
         let (a, n) = (at as usize, count as usize);
         match (rows, insert) {
             (true, true) => {

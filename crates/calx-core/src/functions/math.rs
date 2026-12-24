@@ -3,8 +3,7 @@
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use super::criteria::CriteriaSet;
-use super::grid::Grid;
+use super::criteria::{CriteriaSet, Numbers};
 use super::stat::{mean, variance};
 use super::{
     arg, func, num, text, Agg, EvalCtx, FnResult, FuncSpec, Operand, ALL, ARRAY_NATIVE, NONE, VAR,
@@ -27,9 +26,7 @@ macro_rules! unary {
 pub(crate) use crate::util::snap15;
 
 fn sum(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    let mut s = 0.0;
-    c.visit_numbers(a, Agg::Numbers, &mut |x| s += x)?;
-    num(s)
+    num(c.sum_count(a, Agg::Numbers)?.0)
 }
 
 fn product(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -514,12 +511,12 @@ fn sumxmy2(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 
 fn sumif(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let set = CriteriaSet::new(c, &a[0..2])?;
-    let target = Grid::new(c.opt(a, 2).unwrap_or(&a[0]));
+    let target = Numbers::new(c, c.opt(a, 2).unwrap_or(&a[0]));
     let mut total = 0.0;
     let mut err = None;
-    set.for_each_match(c, &mut |r, col| match target.get(c, r, col) {
-        Value::Number(x) => total += x,
-        Value::Error(e) if err.is_none() => err = Some(*e),
+    set.for_each_match(c, &mut |r, col| match target.number(c, r, col) {
+        Ok(Some(x)) => total += x,
+        Err(e) if err.is_none() => err = Some(e),
         _ => {}
     });
     match err {
@@ -530,12 +527,12 @@ fn sumif(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 
 fn sumifs(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let set = CriteriaSet::new(c, &a[1..])?;
-    let target = Grid::new(&a[0]);
+    let target = Numbers::new(c, &a[0]);
     let mut total = 0.0;
     let mut err = None;
-    set.for_each_match(c, &mut |r, col| match target.get(c, r, col) {
-        Value::Number(x) => total += x,
-        Value::Error(e) if err.is_none() => err = Some(*e),
+    set.for_each_match(c, &mut |r, col| match target.number(c, r, col) {
+        Ok(Some(x)) => total += x,
+        Err(e) if err.is_none() => err = Some(e),
         _ => {}
     });
     match err {

@@ -1,7 +1,6 @@
 //! Descriptive statistics, counting and the conditional aggregates.
 
-use super::criteria::CriteriaSet;
-use super::grid::Grid;
+use super::criteria::{CriteriaSet, Numbers};
 use super::math::{number_pairs, round_dir};
 use super::{arg, func, num, Agg, EvalCtx, FnResult, FuncSpec, Operand, ALL, NONE, VAR, XLFN};
 use crate::eval::nearly_equal;
@@ -39,11 +38,7 @@ pub(crate) fn sorted(mut xs: Vec<f64>) -> Vec<f64> {
 }
 
 fn average(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    let (mut s, mut n) = (0.0, 0usize);
-    c.visit_numbers(a, Agg::Numbers, &mut |x| {
-        s += x;
-        n += 1;
-    })?;
+    let (s, n) = c.sum_count(a, Agg::Numbers)?;
     if n == 0 {
         return Err(ErrorKind::Div0);
     }
@@ -133,12 +128,12 @@ fn matched_numbers(
     pairs: &[Operand],
 ) -> Result<Vec<f64>, ErrorKind> {
     let set = CriteriaSet::new(c, pairs)?;
-    let grid = Grid::new(target);
+    let grid = Numbers::new(c, target);
     let mut out = Vec::new();
     let mut err = None;
-    set.for_each_match(c, &mut |r, col| match grid.get(c, r, col) {
-        Value::Number(x) => out.push(*x),
-        Value::Error(e) if err.is_none() => err = Some(*e),
+    set.for_each_match(c, &mut |r, col| match grid.number(c, r, col) {
+        Ok(Some(x)) => out.push(x),
+        Err(e) if err.is_none() => err = Some(e),
         _ => {}
     });
     match err {

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::addr::{Area, SheetId};
 use crate::ast::{BinOp, Expr, SheetRef, UnOp};
+use crate::column::{self, Column};
 use crate::deps::CellKey;
 use crate::functions::{EagerFn, FuncSpec, Impl};
 use crate::input::text_to_number;
@@ -212,6 +213,8 @@ pub struct EvalCtx<'a> {
     pub row: u32,
     pub col: u32,
     pub(crate) blocked: RefCell<Vec<CellKey>>,
+    /// The column mirrors this evaluation has looked up already.
+    mirrors: RefCell<Vec<(SheetId, u32, *const Column)>>,
     /// Set when the formula worked on a range or array element by element.
     pub(crate) array_used: std::cell::Cell<bool>,
     locals: Vec<(Arc<str>, Operand)>,
@@ -226,6 +229,7 @@ impl<'a> EvalCtx<'a> {
             row,
             col,
             blocked: RefCell::new(Vec::new()),
+            mirrors: RefCell::new(Vec::new()),
             array_used: std::cell::Cell::new(false),
             locals: Vec::new(),
             depth: 0,
@@ -267,10 +271,79 @@ impl<'a> EvalCtx<'a> {
                 if c.flags & (DIRTY | GHOST) != 0 {
                     self.note(s, sheet, row, col, c.flags);
                 }
+                if !s.groups.waiting.is_empty() {
+                    self.note_group(s, sheet, row, col);
+                }
                 &c.value
             }
             None => &EMPTY,
         }
+    }
+
+    /// A cell of a group that waits to be recalculated in bulk.
+    #[cold]
+    fn note_group(&self, s: &Sheet, sheet: SheetId, row: u32, col: u32) {
+        if s.groups.is_waiting(row, col) {
+            self.blocked.borrow_mut().push((sheet, row, col));
+        }
+    }
+
+    /// The packed mirror of the column an area covers, with the first row
+    /// to read and the row to stop before. It is only handed out when
+    /// reading it is as good as reading the cells: the area is one column
+    /// wide and at least `worth` rows tall, and no formula in that column
+    /// is waiting to be recalculated, so there is nothing to wait for.
+    pub(crate) fn column(&self, a: &Area, worth: u32) -> Option<(&'a Column, usize, usize)> {
+        if a.c1 != a.c2 {
+            return None;
+        }
+        let rows = a.r2 - a.r1 + 1;
+        if rows < 32 {
+            return None;
+        }
+        let s = self.wb.sheet_by_id(a.sheet)?;
+        if s.dirty_total != 0 && (s.dirty_in(a.c1) != 0 || !s.ghosts.is_empty()) {
+            return None;
+        }
+        if !s.groups.waiting.is_empty() {
+            let mut waiting = false;
+            s.groups
+                .waiting_in(a.r1, a.c1, a.r2, a.c2, &mut |_, _| waiting = true);
+            if waiting {
+                return None;
+            }
+        }
+        let known = self
+            .mirrors
+            .borrow()
+            .iter()
+            .find(|(sheet, col, _)| *sheet == a.sheet && *col == a.c1)
+            .map(|(_, _, p)| *p);
+        let pointer = match known {
+            Some(p) => p,
+            None => {
+                let shared = match s.column_if_built(a.c1) {
+                    Some(col) => col,
+                    None => {
+                        // A mirror covers the whole column, so it has to be worth building.
+                        if rows < worth || (rows as u64) * 16 < s.stored_rows() as u64 {
+                            return None;
+                        }
+                        s.column(a.c1)
+                    }
+                };
+                let p = Arc::as_ptr(&shared);
+                self.mirrors.borrow_mut().push((a.sheet, a.c1, p));
+                p
+            }
+        };
+        // SAFETY: the sheet keeps its own handle on the mirror. A mirror is
+        // only ever dropped or replaced through `&mut Sheet`, which cannot
+        // exist while this evaluation borrows the workbook for `'a`.
+        let col: &'a Column = unsafe { &*pointer };
+        let start = a.r1 as usize;
+        let end = (a.r2 as usize + 1).min(col.len()).max(start);
+        Some((col, start, end))
     }
 
     /// Calls `f` with every non-empty cell of an area, row by row. The row
@@ -282,6 +355,11 @@ impl<'a> EvalCtx<'a> {
         };
         if s.rows.is_empty() || a.r1 as usize >= s.rows.len() {
             return;
+        }
+        if !s.groups.waiting.is_empty() {
+            s.groups.waiting_in(a.r1, a.c1, a.r2, a.c2, &mut |r, c| {
+                self.blocked.borrow_mut().push((a.sheet, r, c));
+            });
         }
         let last_row = (a.r2 as usize).min(s.rows.len() - 1);
         for r in a.r1 as usize..=last_row {
@@ -460,6 +538,10 @@ impl<'a> EvalCtx<'a> {
                 }
                 Operand::Val(v) => f(to_number(v)?),
                 Operand::Ref(a) => {
+                    if let Some((col, start, end)) = self.column(a, 1024) {
+                        column_numbers(col, start, end, mode, f)?;
+                        continue;
+                    }
                     let mut err = None;
                     self.visit_area(a, &mut |_, _, v| {
                         if err.is_none() {
@@ -475,6 +557,31 @@ impl<'a> EvalCtx<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The sum of the numbers in the arguments and how many there are,
+    /// added up in the order `visit_numbers` hands them out. A tall column
+    /// of plain numbers is added straight from its mirror.
+    pub fn sum_count(&self, args: &[Operand], mode: Agg) -> Result<(f64, usize), ErrorKind> {
+        let (mut sum, mut count) = (0.0f64, 0usize);
+        for op in args {
+            if let Operand::Ref(a) = op {
+                if let Some((col, start, end)) = self.column(a, 1024) {
+                    if start < end && col.all_numbers(start, end - 1) {
+                        for x in &col.nums[start..end] {
+                            sum += *x;
+                        }
+                        count += end - start;
+                        continue;
+                    }
+                }
+            }
+            self.visit_numbers(std::slice::from_ref(op), mode, &mut |x| {
+                sum += x;
+                count += 1;
+            })?;
+        }
+        Ok((sum, count))
     }
 
     /// All the numbers in the arguments, in order.
@@ -788,6 +895,36 @@ impl<'a> EvalCtx<'a> {
     }
 }
 
+/// Feeds the numbers in rows `start..end` of a column mirror to `f`, the
+/// way `visit_numbers` treats the cells of a range.
+fn column_numbers(
+    col: &Column,
+    start: usize,
+    end: usize,
+    mode: Agg,
+    f: &mut dyn FnMut(f64),
+) -> Result<(), ErrorKind> {
+    if start >= end {
+        return Ok(());
+    }
+    if col.all_numbers(start, end - 1) {
+        for x in &col.nums[start..end] {
+            f(*x);
+        }
+        return Ok(());
+    }
+    for row in start..end {
+        match col.kinds[row] {
+            column::NUM => f(col.nums[row]),
+            column::ERR => return Err(column::error_of(col.nums[row])),
+            column::BOOL if mode == Agg::All => f(col.nums[row]),
+            column::TEXT if mode == Agg::All => f(0.0),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn shape(v: &Value) -> (usize, usize) {
     match v {
         Value::Array(a) => (a.rows(), a.cols()),
@@ -879,7 +1016,7 @@ pub fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> Value {
 
 /// A sum or difference that is zero to fifteen digits is zero, so that
 /// `0.1+0.2-0.3` comes out as exactly 0.
-fn snap(result: f64, x: f64, y: f64) -> f64 {
+pub(crate) fn snap(result: f64, x: f64, y: f64) -> f64 {
     if result != 0.0 && result.abs() < x.abs().max(y.abs()) * 1e-15 {
         0.0
     } else {

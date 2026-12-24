@@ -1,9 +1,12 @@
 //! One sheet of cells.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::addr::{Area, SheetId};
 use crate::ast::Expr;
+use crate::bulk::Groups;
+use crate::column::Column;
 use crate::style::StyleId;
 use crate::util::FxHashMap;
 use crate::value::Value;
@@ -11,6 +14,8 @@ use crate::value::Value;
 pub(crate) const DIRTY: u8 = 1;
 pub(crate) const IN_PROGRESS: u8 = 2;
 pub(crate) const GHOST: u8 = 4;
+/// The formula's precedents are in the dependency index (it is not part of a group).
+pub(crate) const REG: u8 = 8;
 
 /// Default column width in logical pixels.
 pub const DEFAULT_COL_WIDTH: f32 = 88.0;
@@ -73,12 +78,51 @@ impl Cell {
     }
 }
 
+/// The column mirrors of a sheet (see `column.rs`). They are derived from
+/// the cells, so a copy of a sheet starts without any.
+#[derive(Default)]
+pub(crate) struct Mirrors {
+    cols: Mutex<Vec<Option<Arc<Column>>>>,
+}
+
+impl Mirrors {
+    fn lock(&self) -> MutexGuard<'_, Vec<Option<Arc<Column>>>> {
+        self.cols
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn get_mut(&mut self) -> &mut Vec<Option<Arc<Column>>> {
+        self.cols
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Clone for Mirrors {
+    fn clone(&self) -> Mirrors {
+        Mirrors::default()
+    }
+}
+
+impl std::fmt::Debug for Mirrors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Mirrors")
+    }
+}
+
 /// A sheet: a sparse-ish grid stored row by row.
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub(crate) id: SheetId,
     pub(crate) name: String,
     pub(crate) rows: Vec<Vec<Cell>>,
+    pub(crate) mirrors: Mirrors,
+    /// Runs of filled-down formulas that are recalculated in bulk.
+    pub(crate) groups: Groups,
+    /// For each column, how many of its formulas are flagged as out of date.
+    pub(crate) dirty: Vec<u32>,
+    pub(crate) dirty_total: usize,
     /// Spilled cell -> the cell holding the array formula.
     pub(crate) ghosts: FxHashMap<(u32, u32), (u32, u32)>,
     /// Column widths in logical pixels, for columns that differ from the default.
@@ -100,6 +144,10 @@ impl Sheet {
             id,
             name: name.to_string(),
             rows: Vec::new(),
+            mirrors: Mirrors::default(),
+            groups: Groups::default(),
+            dirty: Vec::new(),
+            dirty_total: 0,
             ghosts: FxHashMap::default(),
             col_widths: BTreeMap::new(),
             row_heights: BTreeMap::new(),
@@ -142,6 +190,118 @@ impl Sheet {
             line.resize_with(c + 1, Cell::default);
         }
         &mut line[c]
+    }
+
+    // ---- values and their mirrors ------------------------------------------
+
+    /// Stores a value in a cell, creating the cell if need be. Every change
+    /// to a cell's value goes through here or through `write_existing`, so
+    /// that the column mirrors stay true.
+    pub(crate) fn write(&mut self, row: u32, col: u32, value: Value) {
+        self.mirror(row, col, &value);
+        self.cell_or_create(row, col).value = value;
+    }
+
+    /// Stores a value in a cell that exists already; does nothing otherwise.
+    pub(crate) fn write_existing(&mut self, row: u32, col: u32, value: Value) {
+        if self.cell(row, col).is_some() {
+            self.mirror(row, col, &value);
+            if let Some(cell) = self.cell_mut(row, col) {
+                cell.value = value;
+            }
+        }
+    }
+
+    fn mirror(&mut self, row: u32, col: u32, value: &Value) {
+        if let Some(slot) = self.mirrors.get_mut().get_mut(col as usize) {
+            if let Some(column) = slot {
+                match Arc::get_mut(column) {
+                    Some(c) => c.set(row as usize, value),
+                    // Somebody still holds the old mirror; start afresh next time.
+                    None => *slot = None,
+                }
+            }
+        }
+    }
+
+    /// The mirror of a column, built on first use.
+    pub(crate) fn column(&self, col: u32) -> Arc<Column> {
+        let mut cols = self.mirrors.lock();
+        let i = col as usize;
+        if cols.len() <= i {
+            cols.resize_with(i + 1, || None);
+        }
+        if let Some(c) = &cols[i] {
+            return c.clone();
+        }
+        let c = Arc::new(Column::of(&self.rows, i));
+        cols[i] = Some(c.clone());
+        c
+    }
+
+    /// The mirror of a column if it has been built.
+    pub(crate) fn column_if_built(&self, col: u32) -> Option<Arc<Column>> {
+        self.mirrors.lock().get(col as usize).cloned().flatten()
+    }
+
+    /// Takes a column's mirror out, to change it in bulk. Put it back with `set_column`.
+    pub(crate) fn take_column(&mut self, col: u32) -> Option<Column> {
+        let slot = self.mirrors.get_mut().get_mut(col as usize)?;
+        Arc::try_unwrap(slot.take()?).ok()
+    }
+
+    pub(crate) fn set_column(&mut self, col: u32, column: Column) {
+        let cols = self.mirrors.get_mut();
+        let i = col as usize;
+        if cols.len() <= i {
+            cols.resize_with(i + 1, || None);
+        }
+        cols[i] = Some(Arc::new(column));
+    }
+
+    /// Forgets every mirror. Called when cells move (rows or columns are
+    /// inserted or deleted) or change behind the mirrors' back.
+    pub(crate) fn drop_mirrors(&mut self) {
+        self.mirrors.get_mut().clear();
+    }
+
+    // ---- which formulas are out of date --------------------------------------
+
+    /// Flags a formula cell as out of date. False if it already was, or is not a formula.
+    pub(crate) fn flag_dirty(&mut self, row: u32, col: u32) -> bool {
+        match self.cell_mut(row, col) {
+            Some(c) if c.formula.is_some() && c.flags & DIRTY == 0 => {
+                c.flags |= DIRTY;
+                self.count_dirty(col, 1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Clears the flags a cell carries while it waits to be recalculated.
+    pub(crate) fn settle_flags(&mut self, row: u32, col: u32) {
+        if let Some(c) = self.cell_mut(row, col) {
+            let was_dirty = c.flags & DIRTY != 0;
+            c.flags &= !(DIRTY | IN_PROGRESS);
+            if was_dirty {
+                self.count_dirty(col, -1);
+            }
+        }
+    }
+
+    pub(crate) fn count_dirty(&mut self, col: u32, by: i32) {
+        let i = col as usize;
+        if self.dirty.len() <= i {
+            self.dirty.resize(i + 1, 0);
+        }
+        self.dirty[i] = self.dirty[i].wrapping_add_signed(by);
+        self.dirty_total = self.dirty_total.wrapping_add_signed(by as isize);
+    }
+
+    /// How many formulas in a column are flagged as out of date.
+    pub(crate) fn dirty_in(&self, col: u32) -> u32 {
+        self.dirty.get(col as usize).copied().unwrap_or(0)
     }
 
     /// The value of a cell; empty for cells that were never touched.

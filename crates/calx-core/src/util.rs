@@ -58,15 +58,16 @@ pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// A small xorshift generator for `RAND` and friends.
-pub fn next_random(state: &std::cell::Cell<u64>) -> f64 {
-    let mut x = state.get();
+pub fn next_random(state: &std::sync::atomic::AtomicU64) -> f64 {
+    use std::sync::atomic::Ordering;
+    let mut x = state.load(Ordering::Relaxed);
     if x == 0 {
         x = 0x9E37_79B9_7F4A_7C15;
     }
     x ^= x << 13;
     x ^= x >> 7;
     x ^= x << 17;
-    state.set(x);
+    state.store(x, Ordering::Relaxed);
     // 53 random bits make a float in [0, 1).
     (x >> 11) as f64 / (1u64 << 53) as f64
 }

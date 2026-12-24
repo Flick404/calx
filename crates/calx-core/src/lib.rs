@@ -24,6 +24,8 @@
 
 pub mod addr;
 pub mod ast;
+mod bulk;
+mod column;
 pub mod date;
 mod deps;
 mod edit;
@@ -32,6 +34,7 @@ pub mod functions;
 pub mod input;
 pub mod numfmt;
 pub mod parser;
+mod pool;
 pub mod sheet;
 pub mod style;
 pub mod util;

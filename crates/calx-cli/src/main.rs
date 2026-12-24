@@ -9,6 +9,8 @@ use calx_core::functions::{self, Category};
 use calx_core::{cell_name, col_name, parse_area, Expr, Value, Workbook};
 use calx_io::CsvOptions;
 
+mod bench;
+
 const HELP: &str = "\
 calx-cli: the Calx spreadsheet engine from the command line
 
@@ -24,7 +26,11 @@ USAGE
   calx-cli verify <file>                 Recalculate an .xlsx and compare with the values stored in it
         --all                            List every difference, not just the first 25
   calx-cli functions [--markdown]        List the functions Calx implements
-  calx-cli bench [rows]                  Time recalculation on a generated sheet (default 100000 rows)
+  calx-cli bench [rows] [options]        Time the engine on a generated sheet
+        --sheet <mixed|lookup|sumifs>    Which sheet (default: mixed, 100000 rows)
+        --repeat <n>                     Report the median of n runs (default 5)
+        --save <file.xlsx>               Also save the sheet, to time another program on it
+        --read <file.xlsx>               Instead, time reading a saved workbook
   calx-cli --version
 
 Files are read by extension: .xlsx, .xlsm, .csv, .tsv, .txt.";
@@ -46,7 +52,7 @@ fn main() -> ExitCode {
         Some("recalc") => recalc(&args[1..]),
         Some("verify") => verify(&args[1..]),
         Some("functions") => list_functions(&args[1..]),
-        Some("bench") => bench(&args[1..]),
+        Some("bench") => bench::run(&args[1..]),
         Some(other) => Err(format!("unknown command `{other}`; try calx-cli --help")),
     };
     match result {
@@ -391,99 +397,5 @@ fn list_functions(args: &[String]) -> Result<(), String> {
         println!();
     }
     println!("{} functions", all.len());
-    Ok(())
-}
-
-/// Builds a sheet with `rows` rows of three inputs and four formulas, then
-/// times a full recalculation and a single-cell edit.
-fn bench(args: &[String]) -> Result<(), String> {
-    let rows: u32 = match args.first() {
-        Some(a) => a.parse().map_err(|_| format!("`{a}` is not a row count"))?,
-        None => 100_000,
-    };
-    let mut wb = Workbook::new();
-    wb.set_recording(false);
-    let started = Instant::now();
-    for r in 0..rows {
-        let n = r + 1;
-        wb.set_value(0, r, 0, Value::Number((r % 97) as f64 + 1.0));
-        wb.set_value(0, r, 1, Value::Number((r % 13) as f64 * 1.5));
-        wb.set_value(
-            0,
-            r,
-            2,
-            Value::text(["north", "south", "east", "west"][(r % 4) as usize]),
-        );
-        wb.set_formula(0, r, 3, &format!("A{n}*B{n}"))
-            .map_err(|e| e.to_string())?;
-        wb.set_formula(0, r, 4, &format!("IF(D{n}>100,D{n}*0.9,D{n})"))
-            .map_err(|e| e.to_string())?;
-        wb.set_formula(0, r, 5, &format!("ROUND(E{n}/A{n},2)&\" \"&C{n}"))
-            .map_err(|e| e.to_string())?;
-        let above = if r == 0 {
-            "0".to_string()
-        } else {
-            format!("G{r}")
-        };
-        wb.set_formula(0, r, 6, &format!("{above}+E{n}"))
-            .map_err(|e| e.to_string())?;
-    }
-    wb.set_formula(0, 0, 8, &format!("SUM(E1:E{rows})"))
-        .map_err(|e| e.to_string())?;
-    wb.set_formula(0, 1, 8, &format!("SUMIF(C1:C{rows},\"north\",E1:E{rows})"))
-        .map_err(|e| e.to_string())?;
-    wb.set_formula(0, 2, 8, &format!("AVERAGE(D1:D{rows})"))
-        .map_err(|e| e.to_string())?;
-    let built = started.elapsed();
-    let formulas = rows as usize * 4 + 3;
-
-    let started = Instant::now();
-    wb.recalc();
-    let full = started.elapsed();
-
-    // Change one input near the top: its row, the running total below it and the summaries.
-    wb.set_value(0, 10, 0, Value::Number(1234.0));
-    let started = Instant::now();
-    wb.recalc();
-    let edit_top = started.elapsed();
-    let dirty_top = wb.stats().dirty;
-
-    // Change one input near the bottom: only a handful of cells depend on it.
-    wb.set_value(0, rows.saturating_sub(5), 1, Value::Number(7.0));
-    let started = Instant::now();
-    wb.recalc();
-    let edit_bottom = started.elapsed();
-    let dirty_bottom = wb.stats().dirty;
-
-    let started = Instant::now();
-    let bytes = calx_io::write_xlsx(&wb).map_err(|e| e.to_string())?;
-    let saved = started.elapsed();
-    let started = Instant::now();
-    let reloaded = calx_io::read_xlsx(&bytes).map_err(|e| e.to_string())?;
-    let loaded = started.elapsed();
-
-    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-    println!("{rows} rows, {formulas} formulas");
-    println!("  build the sheet            {:>9.1} ms", ms(built));
-    println!(
-        "  full recalculation         {:>9.1} ms   ({:.1} million formulas per second)",
-        ms(full),
-        formulas as f64 / full.as_secs_f64() / 1e6
-    );
-    println!(
-        "  edit near the top          {:>9.1} ms   ({dirty_top} formulas recalculated)",
-        ms(edit_top)
-    );
-    println!(
-        "  edit near the bottom       {:>9.3} ms   ({dirty_bottom} formulas recalculated)",
-        ms(edit_bottom)
-    );
-    println!(
-        "  write .xlsx                {:>9.1} ms   ({:.1} MB)",
-        ms(saved),
-        bytes.len() as f64 / 1e6
-    );
-    println!("  read .xlsx and recalculate {:>9.1} ms", ms(loaded));
-    let _ = reloaded;
     Ok(())
 }

@@ -103,6 +103,33 @@ fn find_exact(
     wild: bool,
     reverse: bool,
 ) -> Option<usize> {
+    // A tall column is searched through its mirror, which keeps its rows
+    // sorted by what they hold.
+    if !wild && line.vertical && line.len > 0 {
+        if let Some(a) = line.grid.area() {
+            let col = a.c1 + line.fixed as u32;
+            let column = Area {
+                sheet: a.sheet,
+                r1: a.r1,
+                c1: col,
+                r2: a.r1 + line.len as u32 - 1,
+                c2: col,
+            };
+            if let Some((mirror, start, end)) = c.column(&column, 256) {
+                if start >= end {
+                    return None;
+                }
+                let hit = match needle {
+                    Value::Text(s) => Some(mirror.find_text(s, start, end - 1, reverse)),
+                    Value::Number(x) => Some(mirror.find_number(*x, start, end - 1, reverse)),
+                    _ => None,
+                };
+                if let Some(hit) = hit {
+                    return hit.map(|row| row - start);
+                }
+            }
+        }
+    }
     if reverse {
         (0..line.len)
             .rev()

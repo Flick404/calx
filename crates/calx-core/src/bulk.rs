@@ -1,0 +1,1500 @@
+//! Bulk evaluation of filled-down formulas.
+//!
+//! A column of formulas that were filled down (`=A2*B2`, `=A3*B3`, …) is
+//! one formula as far as its shape goes: every reference is the same number
+//! of rows away from the cell it sits in. Such a run of cells is a *group*.
+//! Its formula is compiled once into a short program that works on whole
+//! blocks of rows: where a block holds nothing but numbers the arithmetic
+//! runs over plain arrays, and everything else falls back, element by
+//! element, on the very functions the ordinary evaluator uses, so a group
+//! gives the answers its cells would give one at a time. Blocks do not
+//! depend on one another (except in a column that reads its own earlier
+//! rows, such as a running total), so they are worked out on all cores.
+//!
+//! What a program cannot express (ranges that grow with the row, names,
+//! array results, volatile functions, …) is simply not compiled, and those
+//! cells are evaluated one by one as before.
+
+use std::sync::Arc;
+
+use crate::addr::{Area, SheetId};
+use crate::ast::{BinOp, Expr, RangeKind, SheetRef, UnOp};
+use crate::column::{self, Column, BLOCK};
+use crate::eval::{
+    compare, nearly_equal, power, scalar_binary, snap, to_bool, to_number, EvalCtx, Operand,
+};
+use crate::functions::{FuncSpec, Impl, NONE, VOLATILE};
+use crate::numfmt::{push_number, round_half_away};
+use crate::value::{ErrorKind, Value};
+use crate::workbook::Workbook;
+
+/// A column that the formulas of a group read, a fixed number of rows away
+/// from each formula's own row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Source {
+    pub sheet: SheetId,
+    pub col: u32,
+    pub drow: i32,
+}
+
+/// An argument handed to a function.
+#[derive(Debug)]
+pub(crate) enum Arg {
+    /// A value worked out earlier in the program.
+    Reg(usize),
+    /// A reference to one cell, for a parameter that takes references.
+    Cell(Source),
+    /// A reference to a block of cells that moves with the row.
+    Block {
+        sheet: SheetId,
+        c1: u32,
+        c2: u32,
+        d1: i32,
+        d2: i32,
+    },
+    /// A reference that is the same for every row.
+    Fixed(Area),
+    Missing,
+}
+
+#[derive(Debug)]
+pub(crate) enum Op {
+    /// The value of a source, row by row.
+    Source(usize),
+    /// A part of the formula that does not depend on the row.
+    Fixed(usize),
+    Const(Value),
+    Unary(UnOp, usize),
+    Binary(BinOp, usize, usize),
+    If {
+        cond: usize,
+        then: usize,
+        other: Option<usize>,
+    },
+    IfError {
+        value: usize,
+        other: usize,
+        na_only: bool,
+    },
+    /// `a & b & c …`, joined in one go.
+    Concat(Vec<usize>),
+    Call {
+        spec: &'static FuncSpec,
+        args: Vec<Arg>,
+    },
+}
+
+/// A formula compiled for a whole group. Op `i` produces register `i`.
+#[derive(Debug)]
+pub(crate) struct Program {
+    pub ops: Vec<Op>,
+    pub result: usize,
+    /// The columns the ops read through their mirrors.
+    pub sources: Vec<Source>,
+    /// Every column the formula reads relative to its row, references included.
+    pub reads: Vec<Source>,
+    /// The row-independent parts, evaluated once per run.
+    pub fixed: Vec<Expr>,
+    /// Every area the formula reads that stays put.
+    pub fixed_areas: Vec<Area>,
+    /// For each op, whether it depends on the group's own column.
+    pub on_self: Vec<bool>,
+    /// The formula reads earlier rows of its own column (a running total, say).
+    pub chain: bool,
+    /// Each row is a good deal of work (a lookup, a conditional sum), so
+    /// even a short run is worth spreading over the cores.
+    pub heavy: bool,
+    /// For a chain of the form `above ± x` or `above * x`: the operator, the
+    /// register of `x`, and whether the cell above is the left operand.
+    running: Option<(BinOp, usize, bool)>,
+}
+
+/// Functions whose result depends on where the formula sits or on something
+/// other than their arguments.
+fn depends_on_place(name: &str) -> bool {
+    matches!(
+        name,
+        "ROW"
+            | "COLUMN"
+            | "CELL"
+            | "INFO"
+            | "INDIRECT"
+            | "OFFSET"
+            | "SHEET"
+            | "SHEETS"
+            | "FORMULATEXT"
+            | "ISFORMULA"
+            | "SUBTOTAL"
+            | "AGGREGATE"
+            | "NOW"
+            | "TODAY"
+            | "RAND"
+            | "RANDBETWEEN"
+            | "RANDARRAY"
+    )
+}
+
+/// Functions that take ranges but always hand back a plain value.
+fn returns_value(name: &str) -> bool {
+    matches!(
+        name,
+        "SUM"
+            | "MAX"
+            | "MIN"
+            | "AVERAGE"
+            | "COUNT"
+            | "COUNTA"
+            | "COUNTBLANK"
+            | "PRODUCT"
+            | "AND"
+            | "OR"
+            | "XOR"
+            | "SUMIF"
+            | "SUMIFS"
+            | "COUNTIF"
+            | "COUNTIFS"
+            | "AVERAGEIF"
+            | "AVERAGEIFS"
+            | "MAXIFS"
+            | "MINIFS"
+            | "MATCH"
+            | "XMATCH"
+            | "SUMPRODUCT"
+            | "MEDIAN"
+    )
+}
+
+fn same_sheet(a: &Option<SheetRef>, b: &Option<SheetRef>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(SheetRef::Id(x)), Some(SheetRef::Id(y))) => x == y,
+        _ => false,
+    }
+}
+
+/// True when the formula in row `br` is the formula in row `ar` filled down.
+pub(crate) fn same_shape(a: &Expr, ar: u32, b: &Expr, br: u32) -> bool {
+    let d = br as i64 - ar as i64;
+    let same_ref = |p: &crate::ast::CellRef, q: &crate::ast::CellRef, rows_move: bool| {
+        p.abs_row == q.abs_row
+            && p.abs_col == q.abs_col
+            && p.col == q.col
+            && if p.abs_row || !rows_move {
+                p.row == q.row
+            } else {
+                p.row as i64 + d == q.row as i64
+            }
+    };
+    match (a, b) {
+        (Expr::Number(x), Expr::Number(y)) => x.to_bits() == y.to_bits(),
+        (Expr::Text(x), Expr::Text(y)) => x == y,
+        (Expr::Bool(x), Expr::Bool(y)) => x == y,
+        (Expr::Error(x), Expr::Error(y)) => x == y,
+        (Expr::Missing, Expr::Missing) => true,
+        (Expr::Cell { sheet: s1, at: p }, Expr::Cell { sheet: s2, at: q }) => {
+            same_sheet(s1, s2) && same_ref(p, q, true)
+        }
+        (
+            Expr::Range {
+                sheet: s1,
+                a: a1,
+                b: b1,
+                kind: k1,
+            },
+            Expr::Range {
+                sheet: s2,
+                a: a2,
+                b: b2,
+                kind: k2,
+            },
+        ) => {
+            let rows_move = *k1 != RangeKind::Cols;
+            k1 == k2
+                && same_sheet(s1, s2)
+                && same_ref(a1, a2, rows_move)
+                && same_ref(b1, b2, rows_move)
+        }
+        (Expr::Unary(o1, x), Expr::Unary(o2, y)) => o1 == o2 && same_shape(x, ar, y, br),
+        (Expr::Binary(o1, x1, y1), Expr::Binary(o2, x2, y2)) => {
+            o1 == o2 && same_shape(x1, ar, x2, br) && same_shape(y1, ar, y2, br)
+        }
+        (Expr::Func(f1, a1), Expr::Func(f2, a2)) => {
+            std::ptr::eq(*f1, *f2)
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2).all(|(x, y)| same_shape(x, ar, y, br))
+        }
+        (Expr::Paren(x), Expr::Paren(y)) => same_shape(x, ar, y, br),
+        _ => false,
+    }
+}
+
+struct Compiler<'a> {
+    wb: &'a Workbook,
+    sheet: SheetId,
+    row: u32,
+    col: u32,
+    ops: Vec<Op>,
+    on_self: Vec<bool>,
+    sources: Vec<Source>,
+    reads: Vec<Source>,
+    fixed: Vec<Expr>,
+    fixed_areas: Vec<Area>,
+    chain: bool,
+}
+
+/// Compiles the formula in `(row, col)` of `sheet` for the group it heads.
+/// `None` when the formula does something a program cannot express.
+pub(crate) fn compile(
+    wb: &Workbook,
+    expr: &Expr,
+    sheet: SheetId,
+    row: u32,
+    col: u32,
+) -> Option<Program> {
+    let mut c = Compiler {
+        wb,
+        sheet,
+        row,
+        col,
+        ops: Vec::new(),
+        on_self: Vec::new(),
+        sources: Vec::new(),
+        reads: Vec::new(),
+        fixed: Vec::new(),
+        fixed_areas: Vec::new(),
+        chain: false,
+    };
+    let result = c.value(expr)?;
+    for e in &c.fixed {
+        c.fixed_areas
+            .extend(wb.precedents_of(e, sheet).iter().copied());
+    }
+    c.fixed_areas
+        .sort_unstable_by_key(|a| (a.sheet, a.r1, a.c1, a.r2, a.c2));
+    c.fixed_areas.dedup();
+    let mut running = None;
+    if c.chain {
+        if let Op::Binary(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b) = &c.ops[result] {
+            let above = |r: usize| match &c.ops[r] {
+                Op::Source(s) => {
+                    let s = c.sources[*s];
+                    s.sheet == sheet && s.col == col && s.drow == -1
+                }
+                _ => false,
+            };
+            if above(*a) && !c.on_self[*b] {
+                running = Some((*op, *b, true));
+            } else if above(*b) && !c.on_self[*a] {
+                running = Some((*op, *a, false));
+            }
+        }
+    }
+    let heavy = c.ops.iter().any(|op| match op {
+        Op::Call { args, .. } => args
+            .iter()
+            .any(|a| matches!(a, Arg::Fixed(_) | Arg::Block { .. })),
+        _ => false,
+    });
+    Some(Program {
+        heavy,
+        ops: c.ops,
+        result,
+        sources: c.sources,
+        reads: c.reads,
+        fixed: c.fixed,
+        fixed_areas: c.fixed_areas,
+        on_self: c.on_self,
+        chain: c.chain,
+        running,
+    })
+}
+
+impl Compiler<'_> {
+    fn push(&mut self, op: Op, on_self: bool) -> usize {
+        self.ops.push(op);
+        self.on_self.push(on_self);
+        self.ops.len() - 1
+    }
+
+    fn sheet_of(&self, s: &Option<SheetRef>) -> Option<SheetId> {
+        match s {
+            None => Some(self.sheet),
+            Some(SheetRef::Id(id)) => self.wb.sheet_by_id(*id).map(|_| *id),
+            Some(SheetRef::Missing(_)) => None,
+        }
+    }
+
+    fn is_own(&self, sheet: SheetId, col: u32) -> bool {
+        sheet == self.sheet && col == self.col
+    }
+
+    /// Notes that the formula reads `col`, `drow` rows from its own row.
+    fn read(&mut self, sheet: SheetId, col: u32, drow: i64) -> Option<Source> {
+        let drow = i32::try_from(drow).ok()?;
+        if self.is_own(sheet, col) {
+            // Only rows above: the cell itself would be a circular reference,
+            // and rows below would have to be worked out bottom-up.
+            if drow >= 0 {
+                return None;
+            }
+            self.chain = true;
+        }
+        let s = Source { sheet, col, drow };
+        if !self.reads.contains(&s) {
+            self.reads.push(s);
+        }
+        Some(s)
+    }
+
+    fn source(&mut self, s: Source) -> usize {
+        match self.sources.iter().position(|x| *x == s) {
+            Some(i) => i,
+            None => {
+                self.sources.push(s);
+                self.sources.len() - 1
+            }
+        }
+    }
+
+    /// True when the value of `e` is the same in every row of the group.
+    fn is_fixed(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => {
+                true
+            }
+            Expr::Array(_) => true,
+            Expr::Cell { at, .. } => at.abs_row,
+            Expr::Range { a, b, kind, .. } => *kind == RangeKind::Cols || (a.abs_row && b.abs_row),
+            Expr::Unary(_, x) | Expr::Paren(x) => self.is_fixed(x),
+            Expr::Binary(_, a, b) => self.is_fixed(a) && self.is_fixed(b),
+            Expr::Func(spec, args) => {
+                spec.flags & VOLATILE == 0
+                    && !depends_on_place(spec.name)
+                    && args.iter().all(|a| self.is_fixed(a))
+            }
+            _ => false,
+        }
+    }
+
+    /// True when `e` always evaluates to a plain value, never to a reference.
+    fn is_value(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) => true,
+            Expr::Unary(UnOp::Neg | UnOp::Percent, _) => true,
+            Expr::Binary(op, _, _) => *op != BinOp::Range,
+            Expr::Func(spec, _) => {
+                matches!(spec.imp, Impl::Eager(_))
+                    && (spec.arrays == NONE || returns_value(spec.name))
+            }
+            _ => false,
+        }
+    }
+
+    /// Compiles `e` where its value is wanted. Returns the register.
+    fn value(&mut self, e: &Expr) -> Option<usize> {
+        match e {
+            Expr::Number(n) => Some(self.push(Op::Const(Value::Number(*n)), false)),
+            Expr::Text(s) => Some(self.push(Op::Const(Value::Text(s.clone())), false)),
+            Expr::Bool(b) => Some(self.push(Op::Const(Value::Bool(*b)), false)),
+            Expr::Error(k) => Some(self.push(Op::Const(Value::Error(*k)), false)),
+            Expr::Paren(x) => self.value(x),
+            Expr::Unary(UnOp::Plus, x) => self.value(x),
+            _ if self.is_fixed(e) => {
+                self.fixed.push(e.clone());
+                Some(self.push(Op::Fixed(self.fixed.len() - 1), false))
+            }
+            Expr::Cell { sheet, at } => {
+                let sid = self.sheet_of(sheet)?;
+                let s = self.read(sid, at.col, at.row as i64 - self.row as i64)?;
+                let own = self.is_own(sid, at.col);
+                let i = self.source(s);
+                Some(self.push(Op::Source(i), own))
+            }
+            Expr::Unary(op, x) => {
+                let a = self.value(x)?;
+                let on = self.on_self[a];
+                Some(self.push(Op::Unary(*op, a), on))
+            }
+            Expr::Binary(BinOp::Range, _, _) => None,
+            Expr::Binary(BinOp::Concat, _, _) => {
+                let mut parts = Vec::new();
+                self.concat_parts(e, &mut parts)?;
+                let on = parts.iter().any(|p| self.on_self[*p]);
+                Some(self.push(Op::Concat(parts), on))
+            }
+            Expr::Binary(op, a, b) => {
+                let x = self.value(a)?;
+                let y = self.value(b)?;
+                let on = self.on_self[x] || self.on_self[y];
+                Some(self.push(Op::Binary(*op, x, y), on))
+            }
+            Expr::Func(spec, args) => self.call(spec, args),
+            _ => None,
+        }
+    }
+
+    fn concat_parts(&mut self, e: &Expr, parts: &mut Vec<usize>) -> Option<()> {
+        match e {
+            Expr::Paren(x) => self.concat_parts(x, parts),
+            Expr::Binary(BinOp::Concat, a, b) => {
+                self.concat_parts(a, parts)?;
+                self.concat_parts(b, parts)
+            }
+            _ => {
+                parts.push(self.value(e)?);
+                Some(())
+            }
+        }
+    }
+
+    /// A branch of `IF`; a branch left out counts as zero.
+    fn branch(&mut self, e: &Expr) -> Option<usize> {
+        match e {
+            Expr::Missing => Some(self.push(Op::Const(Value::Number(0.0)), false)),
+            _ => self.value(e),
+        }
+    }
+
+    fn call(&mut self, spec: &'static FuncSpec, args: &[Expr]) -> Option<usize> {
+        if matches!(spec.imp, Impl::Lazy(_)) {
+            return match spec.name {
+                "IF" if args.len() >= 2 => {
+                    let cond = self.value(&args[0])?;
+                    let then = self.branch(&args[1])?;
+                    let other = match args.get(2) {
+                        Some(e) => Some(self.branch(e)?),
+                        None => None,
+                    };
+                    let on = self.on_self[cond]
+                        || self.on_self[then]
+                        || other.is_some_and(|o| self.on_self[o]);
+                    Some(self.push(Op::If { cond, then, other }, on))
+                }
+                "IFERROR" | "IFNA" if args.len() == 2 => {
+                    let value = self.value(&args[0])?;
+                    let other = self.branch(&args[1])?;
+                    let on = self.on_self[value] || self.on_self[other];
+                    Some(self.push(
+                        Op::IfError {
+                            value,
+                            other,
+                            na_only: spec.name == "IFNA",
+                        },
+                        on,
+                    ))
+                }
+                _ => None,
+            };
+        }
+        if spec.flags & VOLATILE != 0 || depends_on_place(spec.name) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(args.len());
+        let mut on = false;
+        for (i, a) in args.iter().enumerate() {
+            let mut a = a;
+            while let Expr::Paren(x) = a {
+                a = x;
+            }
+            let arg = if matches!(a, Expr::Missing) {
+                Arg::Missing
+            } else if spec.accepts_array(i) {
+                self.reference(a)?
+            } else {
+                Arg::Reg(self.value(a)?)
+            };
+            if let Arg::Reg(r) = &arg {
+                on |= self.on_self[*r];
+            }
+            out.push(arg);
+        }
+        Some(self.push(Op::Call { spec, args: out }, on))
+    }
+
+    /// An argument for a parameter that takes references and ranges whole.
+    fn reference(&mut self, a: &Expr) -> Option<Arg> {
+        match a {
+            Expr::Cell { sheet, at } => {
+                let sid = self.sheet_of(sheet)?;
+                if at.abs_row {
+                    let area = Area::cell(sid, at.row, at.col);
+                    self.fixed_areas.push(area);
+                    Some(Arg::Fixed(area))
+                } else {
+                    // A function reads the cell itself, which a chain has not written yet.
+                    if self.is_own(sid, at.col) {
+                        return None;
+                    }
+                    let s = self.read(sid, at.col, at.row as i64 - self.row as i64)?;
+                    Some(Arg::Cell(s))
+                }
+            }
+            Expr::Range {
+                sheet,
+                a: p,
+                b: q,
+                kind,
+            } => {
+                let sid = self.sheet_of(sheet)?;
+                if *kind == RangeKind::Cols || (p.abs_row && q.abs_row) {
+                    let area = Area::new(sid, p.row, p.col, q.row, q.col);
+                    self.fixed_areas.push(area);
+                    return Some(Arg::Fixed(area));
+                }
+                if *kind != RangeKind::Cells || p.abs_row || q.abs_row {
+                    return None;
+                }
+                let (d1, d2) = (
+                    p.row.min(q.row) as i64 - self.row as i64,
+                    p.row.max(q.row) as i64 - self.row as i64,
+                );
+                let (c1, c2) = (p.col.min(q.col), p.col.max(q.col));
+                if (d2 - d1 + 1) * (c2 - c1 + 1) as i64 > 256
+                    || (sid == self.sheet && c1 <= self.col && self.col <= c2)
+                {
+                    return None;
+                }
+                for c in c1..=c2 {
+                    for d in d1..=d2 {
+                        self.read(sid, c, d)?;
+                    }
+                }
+                Some(Arg::Block {
+                    sheet: sid,
+                    c1,
+                    c2,
+                    d1: d1 as i32,
+                    d2: d2 as i32,
+                })
+            }
+            _ if self.is_value(a) => Some(Arg::Reg(self.value(a)?)),
+            _ => None,
+        }
+    }
+}
+
+// ---- running a program ------------------------------------------------------
+
+/// The program cannot go on (an array turned up, say). The group's cells go
+/// back to being evaluated one by one.
+#[derive(Debug)]
+pub(crate) struct Bail;
+
+/// Text for a block of rows, stored end to end.
+pub(crate) struct Texts {
+    text: String,
+    ends: Vec<u32>,
+}
+
+impl Texts {
+    pub fn get(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.text[start..self.ends[i] as usize]
+    }
+}
+
+/// The results for a block of rows.
+pub(crate) enum Block {
+    Num(Vec<f64>),
+    Any(Vec<Value>),
+    Text(Texts),
+}
+
+impl Block {
+    pub fn len(&self) -> usize {
+        match self {
+            Block::Num(v) => v.len(),
+            Block::Any(v) => v.len(),
+            Block::Text(t) => t.ends.len(),
+        }
+    }
+}
+
+/// Everything a program needs to run over the rows of its group.
+pub(crate) struct Run<'a> {
+    pub wb: &'a Workbook,
+    pub prog: &'a Program,
+    pub sheet: SheetId,
+    pub col: u32,
+    /// The mirror behind each of `prog.sources`.
+    pub cols: Vec<Arc<Column>>,
+    /// The value of each of `prog.fixed`.
+    pub fixed: Vec<Value>,
+}
+
+/// A register: the value of one op for every row of a block.
+enum Reg<'r> {
+    /// A stretch of a column mirror: element `i` is row `start + i`.
+    View(&'r Column, usize),
+    Num(Vec<f64>),
+    Any(Vec<Value>),
+    Flag(Vec<bool>),
+    Text(Texts),
+    /// The same value in every row.
+    One(Value),
+    /// Not worked out in bulk (it depends on the group's own column).
+    Later,
+}
+
+enum Nums<'a> {
+    Slice(&'a [f64]),
+    Same(f64),
+}
+
+impl Nums<'_> {
+    #[inline]
+    fn at(&self, i: usize) -> f64 {
+        match self {
+            Nums::Slice(s) => s[i],
+            Nums::Same(x) => *x,
+        }
+    }
+}
+
+impl Reg<'_> {
+    /// The numbers, if every element is one.
+    fn nums(&self, n: usize) -> Option<Nums<'_>> {
+        match self {
+            Reg::Num(v) => Some(Nums::Slice(v)),
+            Reg::One(Value::Number(x)) => Some(Nums::Same(*x)),
+            Reg::View(col, start) if n > 0 && col.all_numbers(*start, *start + n - 1) => {
+                Some(Nums::Slice(&col.nums[*start..*start + n]))
+            }
+            _ => None,
+        }
+    }
+
+    fn value(&self, i: usize) -> Value {
+        match self {
+            Reg::View(col, start) => col.value(*start + i),
+            Reg::Num(v) => Value::Number(v[i]),
+            Reg::Any(v) => v[i].clone(),
+            Reg::Flag(v) => Value::Bool(v[i]),
+            Reg::Text(t) => Value::text(t.get(i)),
+            Reg::One(v) => v.clone(),
+            Reg::Later => Value::Empty,
+        }
+    }
+}
+
+/// The spans of rows `lo..=hi` that fall into one mirror block each, as
+/// `(first row, number of rows)`.
+pub(crate) fn blocks(lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    pieces(lo, hi, BLOCK)
+}
+
+/// Rows `lo..=hi` cut into spans of at most `size` rows that do not cross
+/// a multiple of `size`.
+pub(crate) fn pieces(lo: usize, hi: usize, size: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity((hi - lo) / size + 2);
+    let mut at = lo;
+    while at <= hi {
+        let end = ((at / size + 1) * size).min(hi + 1);
+        out.push((at, end - at));
+        at = end;
+    }
+    out
+}
+
+fn settle(v: Value) -> Value {
+    match v {
+        Value::Empty => Value::Number(0.0),
+        other => other,
+    }
+}
+
+fn scalar_unary(op: UnOp, v: &Value) -> Value {
+    match op {
+        UnOp::Plus => v.clone(),
+        UnOp::Neg => match to_number(v) {
+            Ok(n) => Value::Number(-n),
+            Err(e) => Value::Error(e),
+        },
+        UnOp::Percent => match to_number(v) {
+            Ok(n) => Value::Number(n / 100.0),
+            Err(e) => Value::Error(e),
+        },
+    }
+}
+
+fn unary<'r>(op: UnOp, a: &Reg<'r>, n: usize) -> Reg<'r> {
+    if let Some(x) = a.nums(n) {
+        return Reg::Num(
+            (0..n)
+                .map(|i| match op {
+                    UnOp::Neg => -x.at(i),
+                    UnOp::Percent => x.at(i) / 100.0,
+                    UnOp::Plus => x.at(i),
+                })
+                .collect(),
+        );
+    }
+    Reg::Any((0..n).map(|i| scalar_unary(op, &a.value(i))).collect())
+}
+
+fn is_comparison(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+    )
+}
+
+/// A binary operator on two columns of numbers. `None` when some row does
+/// not come out as a number (a division by zero, say).
+fn binary_nums<'r>(op: BinOp, x: &Nums, y: &Nums, n: usize) -> Option<Reg<'r>> {
+    if is_comparison(op) {
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let (p, q) = (x.at(i), y.at(i));
+            let eq = nearly_equal(p, q);
+            out.push(match op {
+                BinOp::Eq => eq,
+                BinOp::Ne => !eq,
+                BinOp::Lt => !eq && p < q,
+                BinOp::Le => eq || p < q,
+                BinOp::Gt => !eq && p > q,
+                _ => eq || p > q,
+            });
+        }
+        return Some(Reg::Flag(out));
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (p, q) = (x.at(i), y.at(i));
+        let r = match op {
+            BinOp::Add => snap(p + q, p, q),
+            BinOp::Sub => snap(p - q, p, q),
+            BinOp::Mul => p * q,
+            BinOp::Div => {
+                if q == 0.0 {
+                    return None;
+                }
+                p / q
+            }
+            BinOp::Pow => power(p, q).ok()?,
+            _ => return None,
+        };
+        if !r.is_finite() {
+            return None;
+        }
+        out.push(r);
+    }
+    Some(Reg::Num(out))
+}
+
+/// A column compared with one value, with each distinct text of the column
+/// compared only once.
+fn compare_view<'r>(op: BinOp, a: &Reg, b: &Reg, n: usize) -> Option<Reg<'r>> {
+    let (col, start, k, flipped) = match (a, b) {
+        (Reg::View(c, s), Reg::One(k)) => (*c, *s, k, false),
+        (Reg::One(k), Reg::View(c, s)) => (*c, *s, k, true),
+        _ => return None,
+    };
+    if matches!(k, Value::Error(_) | Value::Array(_)) {
+        return None;
+    }
+    let test = |v: &Value| {
+        let ord = if flipped {
+            compare(k, v)
+        } else {
+            compare(v, k)
+        };
+        match op {
+            BinOp::Eq => ord.is_eq(),
+            BinOp::Ne => ord.is_ne(),
+            BinOp::Lt => ord.is_lt(),
+            BinOp::Le => ord.is_le(),
+            BinOp::Gt => ord.is_gt(),
+            _ => ord.is_ge(),
+        }
+    };
+    // Per distinct text: 0 not asked yet, 1 no, 2 yes.
+    let mut known: Vec<u8> = Vec::new();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let row = start + i;
+        out.push(match col.kind(row) {
+            column::ERR => return None,
+            column::TEXT => {
+                let id = col.text_id(row) as usize;
+                if known.len() <= id {
+                    known.resize(col.dict.len(), 0);
+                }
+                if known[id] == 0 {
+                    known[id] = if test(&Value::Text(col.dict[id].clone())) {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                known[id] == 2
+            }
+            column::NUM => test(&Value::Number(col.nums[row])),
+            column::EMPTY => test(&Value::Empty),
+            _ => test(&col.value(row)),
+        });
+    }
+    Some(Reg::Flag(out))
+}
+
+fn binary<'r>(op: BinOp, a: &Reg<'r>, b: &Reg<'r>, n: usize) -> Reg<'r> {
+    if let (Some(x), Some(y)) = (a.nums(n), b.nums(n)) {
+        if let Some(r) = binary_nums(op, &x, &y, n) {
+            return r;
+        }
+    } else if is_comparison(op) {
+        if let Some(r) = compare_view(op, a, b, n) {
+            return r;
+        }
+    }
+    Reg::Any(
+        (0..n)
+            .map(|i| scalar_binary(op, &a.value(i), &b.value(i)))
+            .collect(),
+    )
+}
+
+fn scalar_if(cond: &Value, then: impl FnOnce() -> Value, other: impl FnOnce() -> Value) -> Value {
+    match to_bool(cond) {
+        Ok(true) => then(),
+        Ok(false) => other(),
+        Err(e) => Value::Error(e),
+    }
+}
+
+fn if_<'r>(cond: &Reg<'r>, then: &Reg<'r>, other: Option<&Reg<'r>>, n: usize) -> Reg<'r> {
+    if let Reg::Flag(c) = cond {
+        if let (Some(t), Some(e)) = (then.nums(n), other.and_then(|o| o.nums(n))) {
+            return Reg::Num(
+                (0..n)
+                    .map(|i| if c[i] { t.at(i) } else { e.at(i) })
+                    .collect(),
+            );
+        }
+    }
+    let otherwise = |i: usize| match other {
+        Some(o) => o.value(i),
+        None => Value::Bool(false),
+    };
+    Reg::Any(
+        (0..n)
+            .map(|i| match cond {
+                Reg::Flag(c) => {
+                    if c[i] {
+                        then.value(i)
+                    } else {
+                        otherwise(i)
+                    }
+                }
+                _ => scalar_if(&cond.value(i), || then.value(i), || otherwise(i)),
+            })
+            .collect(),
+    )
+}
+
+fn is_hit(v: &Value, na_only: bool) -> bool {
+    if na_only {
+        matches!(v, Value::Error(ErrorKind::NA))
+    } else {
+        v.is_error()
+    }
+}
+
+fn if_error<'r>(value: &Reg<'r>, other: &Reg<'r>, na_only: bool, n: usize) -> Reg<'r> {
+    if let Some(x) = value.nums(n) {
+        return Reg::Num((0..n).map(|i| x.at(i)).collect());
+    }
+    Reg::Any(
+        (0..n)
+            .map(|i| {
+                let v = value.value(i);
+                if is_hit(&v, na_only) {
+                    other.value(i)
+                } else {
+                    v
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Appends the text a value turns into when it is joined to other text.
+/// False for an error, which makes the whole result that error.
+fn push_text(out: &mut String, v: &Value) -> bool {
+    match v {
+        Value::Text(s) => out.push_str(s),
+        Value::Number(x) => push_number(out, *x),
+        Value::Empty => {}
+        Value::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
+        Value::Error(_) | Value::Array(_) => return false,
+    }
+    true
+}
+
+fn concat<'r>(parts: &[usize], regs: &[Reg<'r>], n: usize) -> Reg<'r> {
+    let mut text = String::with_capacity(n * 12);
+    let mut ends = Vec::with_capacity(n);
+    let mut whole = true;
+    'rows: for i in 0..n {
+        for &p in parts {
+            let ok = match &regs[p] {
+                Reg::Num(v) => {
+                    push_number(&mut text, v[i]);
+                    true
+                }
+                Reg::Flag(v) => {
+                    text.push_str(if v[i] { "TRUE" } else { "FALSE" });
+                    true
+                }
+                Reg::Text(t) => {
+                    text.push_str(t.get(i));
+                    true
+                }
+                Reg::View(col, start) => {
+                    let row = start + i;
+                    match col.kind(row) {
+                        column::NUM => push_number(&mut text, col.nums[row]),
+                        column::TEXT => text.push_str(col.text_at(row)),
+                        column::EMPTY => {}
+                        column::BOOL => text.push_str(if col.nums[row] != 0.0 {
+                            "TRUE"
+                        } else {
+                            "FALSE"
+                        }),
+                        _ => {
+                            whole = false;
+                            break 'rows;
+                        }
+                    }
+                    true
+                }
+                Reg::Any(v) => push_text(&mut text, &v[i]),
+                Reg::One(v) => push_text(&mut text, v),
+                Reg::Later => false,
+            };
+            if !ok {
+                whole = false;
+                break 'rows;
+            }
+        }
+        ends.push(text.len() as u32);
+    }
+    if whole {
+        return Reg::Text(Texts { text, ends });
+    }
+    // An error somewhere in the block: join the way the operator itself does.
+    Reg::Any(
+        (0..n)
+            .map(|i| {
+                let mut acc = regs[parts[0]].value(i);
+                for &p in &parts[1..] {
+                    acc = scalar_binary(BinOp::Concat, &acc, &regs[p].value(i));
+                }
+                acc
+            })
+            .collect(),
+    )
+}
+
+/// The argument list for one row.
+fn operands(args: &[Arg], row: u32, value: &dyn Fn(usize) -> Value, out: &mut Vec<Operand>) {
+    out.clear();
+    for a in args {
+        out.push(match a {
+            Arg::Reg(r) => Operand::Val(value(*r)),
+            Arg::Cell(s) => Operand::Ref(Area::cell(
+                s.sheet,
+                (row as i64 + s.drow as i64) as u32,
+                s.col,
+            )),
+            Arg::Block {
+                sheet,
+                c1,
+                c2,
+                d1,
+                d2,
+            } => Operand::Ref(Area {
+                sheet: *sheet,
+                r1: (row as i64 + *d1 as i64) as u32,
+                c1: *c1,
+                r2: (row as i64 + *d2 as i64) as u32,
+                c2: *c2,
+            }),
+            Arg::Fixed(area) => Operand::Ref(*area),
+            Arg::Missing => Operand::Missing,
+        });
+    }
+}
+
+/// Calls a function for one row, the way the evaluator calls it.
+fn call_one(ctx: &mut EvalCtx, spec: &'static FuncSpec, ops: &[Operand]) -> Result<Value, Bail> {
+    let Impl::Eager(f) = spec.imp else {
+        return Err(Bail);
+    };
+    Ok(match f(ctx, ops) {
+        Ok(op) => match ctx.to_value(op) {
+            Value::Array(_) => return Err(Bail),
+            v => v,
+        },
+        Err(e) => Value::Error(e),
+    })
+}
+
+fn call<'r>(
+    run: &Run,
+    spec: &'static FuncSpec,
+    args: &[Arg],
+    regs: &[Reg<'r>],
+    first: usize,
+    n: usize,
+) -> Result<Reg<'r>, Bail> {
+    // Rounding plain numbers to a fixed number of places needs no ceremony.
+    if spec.name == "ROUND" {
+        if let [Arg::Reg(a), Arg::Reg(d)] = args {
+            if let (Some(x), Reg::One(Value::Number(d))) = (regs[*a].nums(n), &regs[*d]) {
+                let digits = d.trunc().clamp(-300.0, 300.0) as i32;
+                return Ok(Reg::Num(
+                    (0..n).map(|i| round_half_away(x.at(i), digits)).collect(),
+                ));
+            }
+        }
+    }
+    let mut ctx = EvalCtx::new(run.wb, run.sheet, first as u32, run.col);
+    let mut ops: Vec<Operand> = Vec::with_capacity(args.len());
+    let mut out: Vec<Value> = Vec::with_capacity(n);
+    let mut all_numbers = true;
+    for i in 0..n {
+        let row = (first + i) as u32;
+        ctx.row = row;
+        operands(args, row, &|r| regs[r].value(i), &mut ops);
+        let v = call_one(&mut ctx, spec, &ops)?;
+        all_numbers &= v.is_number();
+        out.push(v);
+    }
+    if all_numbers {
+        return Ok(Reg::Num(out.iter().filter_map(Value::as_number).collect()));
+    }
+    Ok(Reg::Any(out))
+}
+
+fn eval_op<'r>(
+    run: &'r Run,
+    op: &Op,
+    regs: &[Reg<'r>],
+    first: usize,
+    n: usize,
+) -> Result<Reg<'r>, Bail> {
+    Ok(match op {
+        Op::Source(s) => {
+            let start = first as i64 + run.prog.sources[*s].drow as i64;
+            Reg::View(&run.cols[*s], start.max(0) as usize)
+        }
+        Op::Fixed(i) => Reg::One(run.fixed[*i].clone()),
+        Op::Const(v) => Reg::One(v.clone()),
+        Op::Unary(op, a) => unary(*op, &regs[*a], n),
+        Op::Binary(op, a, b) => binary(*op, &regs[*a], &regs[*b], n),
+        Op::If { cond, then, other } => if_(&regs[*cond], &regs[*then], other.map(|o| &regs[o]), n),
+        Op::IfError {
+            value,
+            other,
+            na_only,
+        } => if_error(&regs[*value], &regs[*other], *na_only, n),
+        Op::Concat(parts) => concat(parts, regs, n),
+        Op::Call { spec, args } => call(run, spec, args, regs, first, n)?,
+    })
+}
+
+fn finish(reg: Reg, n: usize) -> Block {
+    match reg {
+        Reg::Num(v) => Block::Num(v),
+        Reg::Text(t) => Block::Text(t),
+        Reg::Flag(v) => Block::Any(v.into_iter().map(Value::Bool).collect()),
+        Reg::Any(v) => Block::Any(v.into_iter().map(settle).collect()),
+        Reg::One(v) => match settle(v) {
+            Value::Number(x) => Block::Num(vec![x; n]),
+            v => Block::Any(vec![v; n]),
+        },
+        Reg::View(col, start) => {
+            if n > 0 && col.all_numbers(start, start + n - 1) {
+                Block::Num(col.nums[start..start + n].to_vec())
+            } else {
+                Block::Any((0..n).map(|i| settle(col.value(start + i))).collect())
+            }
+        }
+        Reg::Later => Block::Any(vec![Value::Number(0.0); n]),
+    }
+}
+
+/// Works out `n` rows of a group, starting at row `first`. Any thread may
+/// run this; blocks do not depend on one another.
+pub(crate) fn compute_block(run: &Run, first: usize, n: usize) -> Result<Block, Bail> {
+    let prog = run.prog;
+    let mut regs: Vec<Reg> = Vec::with_capacity(prog.ops.len());
+    for op in &prog.ops {
+        let reg = eval_op(run, op, &regs, first, n)?;
+        regs.push(reg);
+    }
+    Ok(finish(regs.swap_remove(prog.result), n))
+}
+
+/// Results of a chain so far: numbers for as long as they are all numbers.
+enum Results {
+    Num(Vec<f64>),
+    Any(Vec<Value>),
+}
+
+impl Results {
+    fn get(&self, i: usize) -> Value {
+        match self {
+            Results::Num(v) => Value::Number(v[i]),
+            Results::Any(v) => v[i].clone(),
+        }
+    }
+
+    fn push(&mut self, v: Value) {
+        match (&mut *self, v) {
+            (Results::Num(xs), Value::Number(x)) => xs.push(x),
+            (Results::Any(vs), v) => vs.push(v),
+            (Results::Num(xs), v) => {
+                let mut all: Vec<Value> = xs.iter().map(|x| Value::Number(*x)).collect();
+                all.push(v);
+                *self = Results::Any(all);
+            }
+        }
+    }
+}
+
+/// Works out rows `lo..=hi` of a group that reads its own earlier rows,
+/// from the top down. The parts of the formula that do not depend on the
+/// column itself are still worked out a block at a time.
+pub(crate) fn compute_chain(run: &Run, lo: usize, hi: usize) -> Result<Vec<Block>, Bail> {
+    let prog = run.prog;
+    let own = prog
+        .sources
+        .iter()
+        .position(|s| s.sheet == run.sheet && s.col == run.col)
+        .map(|i| &*run.cols[i])
+        .ok_or(Bail)?;
+    let mut results = Results::Num(Vec::with_capacity(hi - lo + 1));
+    let mut ctx = EvalCtx::new(run.wb, run.sheet, lo as u32, run.col);
+    let mut ops: Vec<Operand> = Vec::new();
+    let mut scratch: Vec<Value> = vec![Value::Empty; prog.ops.len()];
+    let spans = blocks(lo, hi);
+    for &(first, n) in &spans {
+        let mut regs: Vec<Reg> = Vec::with_capacity(prog.ops.len());
+        for (k, op) in prog.ops.iter().enumerate() {
+            let reg = if prog.on_self[k] {
+                Reg::Later
+            } else {
+                eval_op(run, op, &regs, first, n)?
+            };
+            regs.push(reg);
+        }
+        let mut i = 0;
+        // `above ± x` over plain numbers: a running total.
+        if let Some((op, x, above_left)) = prog.running {
+            if let Some(xs) = regs[x].nums(n) {
+                let above = if first > lo {
+                    results.get(first - lo - 1)
+                } else if first > 0 {
+                    own.value(first - 1)
+                } else {
+                    Value::Empty
+                };
+                let start = match above {
+                    Value::Number(a) => Some(a),
+                    Value::Empty => Some(0.0),
+                    _ => None,
+                };
+                if let (Some(mut acc), Results::Num(out)) = (start, &mut results) {
+                    if let (BinOp::Add, Nums::Slice(vs)) = (op, &xs) {
+                        // The common case, kept tight: a column added up.
+                        for &v in vs.iter() {
+                            let r = snap(acc + v, acc, v);
+                            if !r.is_finite() {
+                                break;
+                            }
+                            acc = r;
+                            out.push(r);
+                            i += 1;
+                        }
+                    }
+                    while i < n {
+                        let v = xs.at(i);
+                        let r = match (op, above_left) {
+                            (BinOp::Add, _) => snap(acc + v, acc, v),
+                            (BinOp::Sub, true) => snap(acc - v, acc, v),
+                            (BinOp::Sub, false) => snap(v - acc, v, acc),
+                            _ => acc * v,
+                        };
+                        if !r.is_finite() {
+                            break;
+                        }
+                        acc = r;
+                        out.push(r);
+                        i += 1;
+                    }
+                }
+            }
+        }
+        // Whatever is left of the block, one row at a time.
+        while i < n {
+            let row = first + i;
+            ctx.row = row as u32;
+            for (k, op) in prog.ops.iter().enumerate() {
+                if !prog.on_self[k] {
+                    continue;
+                }
+                let get = |r: usize| -> Value {
+                    if prog.on_self[r] {
+                        scratch[r].clone()
+                    } else {
+                        regs[r].value(i)
+                    }
+                };
+                let v = match op {
+                    Op::Source(s) => {
+                        let at = row as i64 + prog.sources[*s].drow as i64;
+                        if at >= lo as i64 {
+                            results.get(at as usize - lo)
+                        } else if at >= 0 {
+                            own.value(at as usize)
+                        } else {
+                            Value::Empty
+                        }
+                    }
+                    Op::Unary(u, a) => scalar_unary(*u, &get(*a)),
+                    Op::Binary(b, x, y) => scalar_binary(*b, &get(*x), &get(*y)),
+                    Op::If { cond, then, other } => scalar_if(
+                        &get(*cond),
+                        || get(*then),
+                        || match other {
+                            Some(o) => get(*o),
+                            None => Value::Bool(false),
+                        },
+                    ),
+                    Op::IfError {
+                        value,
+                        other,
+                        na_only,
+                    } => {
+                        let v = get(*value);
+                        if is_hit(&v, *na_only) {
+                            get(*other)
+                        } else {
+                            v
+                        }
+                    }
+                    Op::Concat(parts) => {
+                        let mut acc = get(parts[0]);
+                        for &p in &parts[1..] {
+                            acc = scalar_binary(BinOp::Concat, &acc, &get(p));
+                        }
+                        acc
+                    }
+                    Op::Call { spec, args } => {
+                        operands(args, row as u32, &get, &mut ops);
+                        call_one(&mut ctx, spec, &ops)?
+                    }
+                    Op::Fixed(_) | Op::Const(_) => Value::Empty,
+                };
+                scratch[k] = v;
+            }
+            results.push(settle(scratch[prog.result].clone()));
+            i += 1;
+        }
+    }
+    // Hand the results back in the same blocks.
+    let mut out = Vec::with_capacity(spans.len());
+    match results {
+        Results::Num(v) => {
+            let mut at = 0;
+            for &(_, n) in &spans {
+                out.push(Block::Num(v[at..at + n].to_vec()));
+                at += n;
+            }
+        }
+        Results::Any(v) => {
+            let mut it = v.into_iter();
+            for &(_, n) in &spans {
+                out.push(Block::Any(it.by_ref().take(n).collect()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---- the groups of a sheet ----------------------------------------------------
+
+/// A run of cells in one column whose formulas are one formula filled down.
+pub(crate) struct Group {
+    pub col: u32,
+    pub r0: u32,
+    pub r1: u32,
+    pub prog: Arc<Program>,
+    /// The rows waiting to be recalculated, as one span.
+    pub dirty: Option<(u32, u32)>,
+    pub in_progress: bool,
+    /// Set while the group sits in the queue of a dependency trace.
+    pub queued: bool,
+}
+
+/// The groups of one sheet. They are derived from the formulas, so a copy
+/// of a sheet starts with none.
+#[derive(Default)]
+pub(crate) struct Groups {
+    list: Vec<Option<Group>>,
+    /// For each column, its groups from the top down.
+    by_col: crate::util::FxHashMap<u32, Vec<usize>>,
+    /// The groups with rows waiting to be recalculated.
+    pub waiting: Vec<usize>,
+}
+
+impl Clone for Groups {
+    fn clone(&self) -> Groups {
+        Groups::default()
+    }
+}
+
+impl std::fmt::Debug for Groups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Groups({})",
+            self.by_col.values().map(Vec::len).sum::<usize>()
+        )
+    }
+}
+
+impl Groups {
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.by_col.clear();
+        self.waiting.clear();
+    }
+
+    pub fn get(&self, id: usize) -> Option<&Group> {
+        self.list.get(id).and_then(Option::as_ref)
+    }
+
+    /// How many group slots there are, removed groups included.
+    pub fn count(&self) -> usize {
+        self.list.len()
+    }
+
+    /// How many cells the groups hold between them.
+    pub fn rows(&self) -> usize {
+        self.list
+            .iter()
+            .flatten()
+            .map(|g| (g.r1 - g.r0) as usize + 1)
+            .sum()
+    }
+
+    pub fn get_mut(&mut self, id: usize) -> Option<&mut Group> {
+        self.list.get_mut(id).and_then(Option::as_mut)
+    }
+
+    /// The group holding a cell.
+    pub fn at(&self, row: u32, col: u32) -> Option<usize> {
+        let ids = self.by_col.get(&col)?;
+        let i = ids.partition_point(|id| self.list[*id].as_ref().is_some_and(|g| g.r1 < row));
+        let id = *ids.get(i)?;
+        let g = self.list[id].as_ref()?;
+        (g.r0 <= row && row <= g.r1).then_some(id)
+    }
+
+    /// The groups of a column that touch rows `r1..=r2`.
+    pub fn in_rows(&self, col: u32, r1: u32, r2: u32) -> Vec<usize> {
+        match self.by_col.get(&col) {
+            Some(ids) => ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.list[*id]
+                        .as_ref()
+                        .is_some_and(|g| g.r0 <= r2 && r1 <= g.r1)
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, group: Group) -> usize {
+        let id = self.list.len();
+        let ids = self.by_col.entry(group.col).or_default();
+        let at = ids.partition_point(|i| self.list[*i].as_ref().is_some_and(|g| g.r0 < group.r0));
+        ids.insert(at, id);
+        self.list.push(Some(group));
+        id
+    }
+
+    pub fn remove(&mut self, id: usize) -> Option<Group> {
+        let group = self.list.get_mut(id)?.take()?;
+        if let Some(ids) = self.by_col.get_mut(&group.col) {
+            ids.retain(|i| *i != id);
+            if ids.is_empty() {
+                self.by_col.remove(&group.col);
+            }
+        }
+        self.waiting.retain(|i| *i != id);
+        Some(group)
+    }
+
+    /// Adds rows to those of a group that wait to be recalculated. A group
+    /// that reads its own earlier rows waits from there to its end. Returns
+    /// whether the waiting span grew.
+    pub fn mark(&mut self, id: usize, lo: u32, hi: u32) -> bool {
+        let Some(g) = self.list.get_mut(id).and_then(Option::as_mut) else {
+            return false;
+        };
+        let lo = lo.max(g.r0);
+        let hi = if g.prog.chain { g.r1 } else { hi.min(g.r1) };
+        if lo > hi {
+            return false;
+        }
+        match g.dirty {
+            None => {
+                g.dirty = Some((lo, hi));
+                self.waiting.push(id);
+                true
+            }
+            Some((a, b)) => {
+                let wider = (a.min(lo), b.max(hi));
+                g.dirty = Some(wider);
+                wider != (a, b)
+            }
+        }
+    }
+
+    /// The group has been recalculated.
+    pub fn settle(&mut self, id: usize) {
+        if let Some(g) = self.list.get_mut(id).and_then(Option::as_mut) {
+            g.dirty = None;
+            g.in_progress = false;
+        }
+        self.waiting.retain(|i| *i != id);
+    }
+
+    /// True when a cell belongs to a group and waits to be recalculated with it.
+    pub fn is_waiting(&self, row: u32, col: u32) -> bool {
+        self.at(row, col)
+            .and_then(|id| self.get(id))
+            .and_then(|g| g.dirty)
+            .is_some_and(|(lo, hi)| lo <= row && row <= hi)
+    }
+
+    /// Calls `f` with one waiting cell of every group that has rows
+    /// waiting inside the block.
+    pub fn waiting_in(&self, r1: u32, c1: u32, r2: u32, c2: u32, f: &mut dyn FnMut(u32, u32)) {
+        for &id in &self.waiting {
+            if let Some(g) = self.get(id) {
+                if let Some((lo, hi)) = g.dirty {
+                    if g.col >= c1 && g.col <= c2 && lo <= r2 && r1 <= hi {
+                        f(lo.max(r1), g.col);
+                    }
+                }
+            }
+        }
+    }
+}

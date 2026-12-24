@@ -633,6 +633,156 @@ pub(crate) fn fixed_digits(x: f64, decimals: usize) -> (String, String) {
     (to_s(&int), to_s(&frac))
 }
 
+/// Powers of ten a double holds exactly.
+const POW10: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// A few bytes of text on the stack, for formatting without the heap.
+struct Scratch {
+    buf: [u8; 40],
+    len: usize,
+}
+
+impl std::fmt::Write for Scratch {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        if end > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Reads `d.ddde±x` as (digits as one integer, how many digits, exponent).
+fn read_exp(text: &[u8]) -> Option<(u64, u32, i32)> {
+    let mut digits = 0u64;
+    let mut count = 0u32;
+    let mut i = 0;
+    while i < text.len() && text[i] != b'e' {
+        if text[i].is_ascii_digit() {
+            digits = digits * 10 + (text[i] - b'0') as u64;
+            count += 1;
+        }
+        i += 1;
+    }
+    let exp = std::str::from_utf8(text.get(i + 1..)?).ok()?.parse().ok()?;
+    Some((digits, count, exp))
+}
+
+/// The fifteen significant digits a spreadsheet keeps of a positive
+/// number: an integer from 10^14 up to (not including) 10^15, and the
+/// power of ten of its first digit. This is exactly what `{:.14e}` prints,
+/// reached more quickly for the many numbers that need fewer digits.
+fn digits15(x: f64) -> (u64, i32) {
+    use std::fmt::Write;
+    if let Some(quick) = digits15_quick(x) {
+        return quick;
+    }
+    // The shortest digits that identify a double are, when there are no
+    // more than fifteen of them, also its first fifteen digits. (Not so for
+    // the subnormal numbers next to zero, which carry fewer digits.)
+    let mut short = Scratch {
+        buf: [0; 40],
+        len: 0,
+    };
+    if x >= f64::MIN_POSITIVE && write!(short, "{x:e}").is_ok() {
+        if let Some((digits, count, exp)) = read_exp(&short.buf[..short.len]) {
+            if count <= 15 {
+                return (digits * 10u64.pow(15 - count), exp);
+            }
+        }
+    }
+    let mut exact = Scratch {
+        buf: [0; 40],
+        len: 0,
+    };
+    if write!(exact, "{x:.14e}").is_ok() {
+        if let Some((digits, 15, exp)) = read_exp(&exact.buf[..exact.len]) {
+            return (digits, exp);
+        }
+    }
+    (0, 0)
+}
+
+/// The fifteen digits of `x` by scaling it to a whole number with a single
+/// multiplication. The product is off by less than a sixteenth, so this
+/// answers only when it lies well clear of a half, where rounding it to a
+/// whole number cannot go the wrong way.
+fn digits15_quick(x: f64) -> Option<(u64, i32)> {
+    if !(1e-7..1e15).contains(&x) {
+        return None;
+    }
+    // The power of ten of the first digit, from the power of two.
+    let two = ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    let mut e = (two * 1233) >> 12;
+    let mut y = 0.0;
+    for _ in 0..3 {
+        let k = 14 - e;
+        if !(0..=22).contains(&k) {
+            return None;
+        }
+        y = x * POW10[k as usize];
+        if y >= 1e15 {
+            e += 1;
+        } else if y < 1e14 {
+            e -= 1;
+        } else {
+            break;
+        }
+    }
+    if !(1e14..1e15).contains(&y) {
+        return None;
+    }
+    let whole = y.floor();
+    let part = y - whole;
+    if (part - 0.5).abs() < 0.1 {
+        return None;
+    }
+    let mut m = whole as u64 + (part > 0.5) as u64;
+    if m >= 1_000_000_000_000_000 {
+        m = 100_000_000_000_000;
+        e += 1;
+    }
+    Some((m, e))
+}
+
+/// `m × 10^p` as a double, when that takes a single correctly rounded step.
+fn scale10(m: u64, p: i32) -> Option<f64> {
+    match p {
+        0 => Some(m as f64),
+        1..=22 => Some(m as f64 * POW10[p as usize]),
+        -22..=-1 => Some(m as f64 / POW10[(-p) as usize]),
+        _ => None,
+    }
+}
+
+/// A positive number rounded half up at `decimals` places of its
+/// fifteen-digit form. `None` for the rare sizes the quick way does not cover.
+fn round_at(a: f64, decimals: usize) -> Option<f64> {
+    let (m, e) = digits15(a);
+    if m == 0 {
+        return None;
+    }
+    let drop = 14 - e as i64 - decimals as i64;
+    if drop <= 0 {
+        // Nothing beyond the wanted place: the fifteen-digit form itself.
+        return scale10(m, e - 14);
+    }
+    if drop > 15 {
+        return Some(0.0);
+    }
+    let unit = 10u64.pow(drop as u32);
+    let mut q = m / unit;
+    if m % unit >= unit / 2 {
+        q += 1;
+    }
+    Some(q as f64 / POW10[decimals])
+}
+
 /// Rounds half away from zero at `digits` decimal places (negative values
 /// round to tens, hundreds, …), working on the decimal representation.
 pub fn round_half_away(x: f64, digits: i32) -> f64 {
@@ -645,11 +795,17 @@ pub fn round_half_away(x: f64, digits: i32) -> f64 {
         if digits > 15 {
             return x;
         }
+        if let Some(r) = round_at(a, digits as usize) {
+            return sign * r;
+        }
         let (i, f) = fixed_digits(a, digits as usize);
         let s = if f.is_empty() { i } else { format!("{i}.{f}") };
         sign * s.parse::<f64>().unwrap_or(a)
     } else {
         let scale = 10f64.powi(-digits);
+        if let Some(r) = round_at(a / scale, 0) {
+            return sign * r * scale;
+        }
         let (i, _) = fixed_digits(a / scale, 0);
         sign * i.parse::<f64>().unwrap_or(0.0) * scale
     }
@@ -698,6 +854,104 @@ fn sci(x: f64, max_decimals: usize) -> String {
 /// as twenty characters allow. Whole numbers a double holds exactly are
 /// always written out in full.
 pub fn number_to_text(n: f64) -> String {
+    let mut out = String::new();
+    push_number(&mut out, n);
+    out
+}
+
+/// Appends what [`number_to_text`] returns for `n` to `out`.
+pub fn push_number(out: &mut String, n: f64) {
+    if n == 0.0 {
+        out.push('0');
+        return;
+    }
+    if !n.is_finite() {
+        out.push_str("#NUM!");
+        return;
+    }
+    if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+        push_whole(out, n as i64);
+        return;
+    }
+    let (m, e) = digits15(n.abs());
+    if m != 0 && (-40..40).contains(&e) {
+        let mut digits = [0u8; 15];
+        let mut rest = m;
+        for d in digits.iter_mut().rev() {
+            *d = b'0' + (rest % 10) as u8;
+            rest /= 10;
+        }
+        // The last digit that is not a trailing zero.
+        let last = digits.iter().rposition(|d| *d != b'0').unwrap_or(0);
+        let length = if e >= 0 {
+            let whole = e as usize + 1;
+            whole
+                + if last >= whole {
+                    1 + last + 1 - whole
+                } else {
+                    0
+                }
+        } else {
+            2 + (-e - 1) as usize + last + 1
+        };
+        if length <= 20 {
+            if n < 0.0 {
+                out.push('-');
+            }
+            if e >= 0 {
+                let whole = e as usize + 1;
+                for d in digits.iter().take(whole) {
+                    out.push(*d as char);
+                }
+                for _ in 15..whole {
+                    out.push('0');
+                }
+                if last >= whole {
+                    out.push('.');
+                    for d in &digits[whole..=last] {
+                        out.push(*d as char);
+                    }
+                }
+            } else {
+                out.push_str("0.");
+                for _ in 0..(-e - 1) {
+                    out.push('0');
+                }
+                for d in &digits[..=last] {
+                    out.push(*d as char);
+                }
+            }
+            return;
+        }
+    }
+    out.push_str(&number_to_text_slow(n));
+}
+
+/// A whole number in decimal.
+fn push_whole(out: &mut String, n: i64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    let mut rest = n.unsigned_abs();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        out.push('-');
+    }
+    for d in &buf[i..] {
+        out.push(*d as char);
+    }
+}
+
+/// [`number_to_text`] the long way round, digit by digit. The quick path
+/// above must agree with it everywhere, and falls back on it for numbers
+/// that need scientific notation.
+fn number_to_text_slow(n: f64) -> String {
     if n == 0.0 {
         return "0".to_string();
     }
@@ -1429,6 +1683,139 @@ pub fn builtin_id(code: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// `round_half_away` the long way round, as the quick path must agree with it.
+    fn round_half_away_slow(x: f64, digits: i32) -> f64 {
+        if !x.is_finite() || x == 0.0 {
+            return x;
+        }
+        let sign = if x < 0.0 { -1.0 } else { 1.0 };
+        let a = x.abs();
+        if digits >= 0 {
+            if digits > 15 {
+                return x;
+            }
+            let (i, f) = fixed_digits(a, digits as usize);
+            let s = if f.is_empty() { i } else { format!("{i}.{f}") };
+            sign * s.parse::<f64>().unwrap_or(a)
+        } else {
+            let scale = 10f64.powi(-digits);
+            let (i, _) = fixed_digits(a / scale, 0);
+            sign * i.parse::<f64>().unwrap_or(0.0) * scale
+        }
+    }
+
+    /// Numbers of every size and shape: tidy decimals, the noise arithmetic
+    /// leaves behind, powers of ten and their neighbours, and random bits.
+    fn samples() -> Vec<f64> {
+        let mut out = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            0.1,
+            0.2,
+            0.3,
+            0.1 + 0.2,
+            1.005,
+            2.675,
+            1.15,
+            1e15,
+            1e16,
+            9.999999999999999e14,
+            123456789012345.6,
+            1234567890123456.7,
+            0.000001,
+            1e-7,
+            1.7976931348623157e308,
+            5e-324,
+            2.2250738585072014e-308,
+            9007199254740992.0,
+            9007199254740993.0,
+            4503599627370496.5,
+            0.999999999999999,
+            0.9999999999999999,
+            99999.999999999,
+            0.045,
+            0.055,
+            1e21,
+            1e22,
+            1e23,
+            123456.7890125,
+            1e-40,
+            1e-41,
+            1.5e39,
+            1.5e40,
+            1.5e41,
+            99999999999999990000.0,
+            1.234_567_890_123_45e-4,
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..40_000u32 {
+            let r = next();
+            // A tidy decimal with up to six places.
+            out.push(
+                (r % 2_000_000_000) as f64
+                    / [1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6][(i % 7) as usize],
+            );
+            // The same kind of number after a little arithmetic.
+            out.push(((r % 100_000) as f64 * 0.1 + 0.2) * 0.9 / 3.0);
+            // Random bits: every size a double can take.
+            let bits = f64::from_bits(next());
+            if bits.is_finite() {
+                out.push(bits);
+            }
+            // Around a power of ten.
+            let p = 10f64.powi((r % 60) as i32 - 30);
+            out.push(p * (1.0 + (i as f64 - 20_000.0) * 1e-16));
+        }
+        let negated: Vec<f64> = out.iter().map(|x| -x).collect();
+        out.extend(negated);
+        out
+    }
+
+    #[test]
+    fn the_quick_number_text_agrees_with_the_long_way() {
+        for x in samples() {
+            assert_eq!(number_to_text(x), number_to_text_slow(x), "{x:e}");
+        }
+    }
+
+    #[test]
+    fn the_quick_rounding_agrees_with_the_long_way() {
+        for x in samples() {
+            for digits in [-3, -1, 0, 1, 2, 3, 6, 9, 14, 15, 16] {
+                let (quick, slow) = (round_half_away(x, digits), round_half_away_slow(x, digits));
+                assert!(
+                    quick.to_bits() == slow.to_bits() || (quick == 0.0 && slow == 0.0),
+                    "{x:e} at {digits}: {quick:e} against {slow:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fifteen_digits_match_the_formatter() {
+        for x in samples() {
+            let a = x.abs();
+            if a == 0.0 {
+                continue;
+            }
+            let (m, e) = digits15(a);
+            let text = format!("{a:.14e}");
+            let (mant, exp) = text.split_once('e').unwrap();
+            let digits: String = mant.chars().filter(char::is_ascii_digit).collect();
+            assert_eq!(m.to_string(), digits, "{a:e}");
+            assert_eq!(e, exp.parse::<i32>().unwrap(), "{a:e}");
+        }
+    }
+
     use super::*;
 
     fn f(n: f64, code: &str) -> String {

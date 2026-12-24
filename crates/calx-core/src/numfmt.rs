@@ -20,7 +20,10 @@ pub struct Formatted {
 
 impl Formatted {
     fn plain(text: impl Into<String>) -> Formatted {
-        Formatted { text: text.into(), color: None }
+        Formatted {
+            text: text.into(),
+            color: None,
+        }
     }
 }
 
@@ -92,7 +95,12 @@ struct Section {
 
 impl Section {
     fn new() -> Section {
-        Section { toks: Vec::new(), color: None, cond: None, kind: Kind::Number }
+        Section {
+            toks: Vec::new(),
+            color: None,
+            cond: None,
+            kind: Kind::Number,
+        }
     }
 
     fn lit(&mut self, s: &str) {
@@ -114,12 +122,18 @@ fn is_general(code: &str) -> bool {
 fn matches_at(chars: &[char], i: usize, word: &str) -> bool {
     let w: Vec<char> = word.chars().collect();
     i + w.len() <= chars.len()
-        && chars[i..i + w.len()].iter().zip(&w).all(|(a, b)| a.eq_ignore_ascii_case(b))
+        && chars[i..i + w.len()]
+            .iter()
+            .zip(&w)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 fn run_len(chars: &[char], i: usize) -> usize {
     let c = chars[i].to_ascii_lowercase();
-    chars[i..].iter().take_while(|x| x.to_ascii_lowercase() == c).count()
+    chars[i..]
+        .iter()
+        .take_while(|x| x.to_ascii_lowercase() == c)
+        .count()
 }
 
 fn parse(code: &str) -> Vec<Section> {
@@ -209,7 +223,11 @@ fn parse(code: &str) -> Vec<Section> {
             }
             'y' | 'Y' | 'e' | 'E' => {
                 let n = run_len(&chars, i);
-                cur.toks.push(Tok::Year(if c.eq_ignore_ascii_case(&'e') { 4 } else { n.min(4) as u8 }));
+                cur.toks.push(Tok::Year(if c.eq_ignore_ascii_case(&'e') {
+                    4
+                } else {
+                    n.min(4) as u8
+                }));
                 i += n;
             }
             'm' | 'M' => {
@@ -315,9 +333,13 @@ fn finish(mut sec: Section) -> Section {
             match &old[i] {
                 Tok::Point
                     if matches!(old.get(i + 1), Some(Tok::Digit(b'0')))
-                        && toks.iter().rev().find(|t| !matches!(t, Tok::Lit(_))).is_some_and(
-                            |t| matches!(t, Tok::Second(_) | Tok::Elapsed(b's', _)),
-                        ) =>
+                        && toks
+                            .iter()
+                            .rev()
+                            .find(|t| !matches!(t, Tok::Lit(_)))
+                            .is_some_and(|t| {
+                                matches!(t, Tok::Second(_) | Tok::Elapsed(b's', _))
+                            }) =>
                 {
                     let mut n = 0;
                     while matches!(old.get(i + 1 + n), Some(Tok::Digit(b'0'))) {
@@ -353,8 +375,9 @@ fn finish(mut sec: Section) -> Section {
             }
         }
         // An `m` next to hours or seconds means minutes.
-        let idx: Vec<usize> =
-            (0..toks.len()).filter(|&k| !matches!(toks[k], Tok::Lit(_))).collect();
+        let idx: Vec<usize> = (0..toks.len())
+            .filter(|&k| !matches!(toks[k], Tok::Lit(_)))
+            .collect();
         for (pos, &k) in idx.iter().enumerate() {
             if let Tok::Month(n) = toks[k] {
                 if n > 2 {
@@ -444,7 +467,10 @@ fn format_text(s: &str, code: &str) -> Formatted {
                     _ => {}
                 }
             }
-            Formatted { text: out, color: sec.color }
+            Formatted {
+                text: out,
+                color: sec.color,
+            }
         }
     }
 }
@@ -488,7 +514,10 @@ pub fn format_number(n: f64, code: &str) -> Formatted {
         Kind::Date => render_date(sec, n),
         Kind::Number => render_number(sec, n.abs(), auto_minus && n < 0.0),
     };
-    Formatted { text, color: sec.color }
+    Formatted {
+        text,
+        color: sec.color,
+    }
 }
 
 fn pick_section(secs: &[Section], n: f64) -> (&Section, bool) {
@@ -542,7 +571,11 @@ pub(crate) fn fixed_digits(x: f64, decimals: usize) -> (String, String) {
     let s = format!("{:.14e}", x);
     let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
-    let digits: Vec<u8> = mant.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect();
+    let digits: Vec<u8> = mant
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .map(|b| b - b'0')
+        .collect();
     let mut int: Vec<u8>;
     let mut frac: Vec<u8>;
     if exp >= 0 {
@@ -625,7 +658,9 @@ pub fn round_half_away(x: f64, digits: i32) -> f64 {
 fn exponent_of(x: f64) -> i32 {
     // Decimal exponent of the 15-digit representation.
     let s = format!("{:.14e}", x.abs());
-    s.split_once('e').and_then(|(_, e)| e.parse().ok()).unwrap_or(0)
+    s.split_once('e')
+        .and_then(|(_, e)| e.parse().ok())
+        .unwrap_or(0)
 }
 
 fn sci(x: f64, max_decimals: usize) -> String {
@@ -679,7 +714,11 @@ pub fn number_to_text(n: f64) -> String {
         let f = f.trim_end_matches('0');
         let body = if f.is_empty() { i } else { format!("{i}.{f}") };
         if body.len() <= 20 {
-            return if n < 0.0 && body != "0" { format!("-{body}") } else { body };
+            return if n < 0.0 && body != "0" {
+                format!("-{body}")
+            } else {
+                body
+            };
         }
     }
     let exponent_len = if e.abs() >= 100 { 5 } else { 4 };
@@ -735,9 +774,13 @@ fn render_number(sec: &Section, x: f64, minus: bool) -> String {
     }
     let exp_at = toks.iter().position(|t| matches!(t, Tok::Exp(_)));
     let mant_end = exp_at.unwrap_or(toks.len());
-    let point_at = toks[..mant_end].iter().position(|t| matches!(t, Tok::Point));
+    let point_at = toks[..mant_end]
+        .iter()
+        .position(|t| matches!(t, Tok::Point));
     let int_end = point_at.unwrap_or(mant_end);
-    let slash_at = toks[..mant_end].iter().position(|t| matches!(t, Tok::Slash));
+    let slash_at = toks[..mant_end]
+        .iter()
+        .position(|t| matches!(t, Tok::Slash));
 
     let is_digit = |t: &Tok| matches!(t, Tok::Digit(_));
     let int_ph: Vec<usize> = (0..int_end).filter(|&k| is_digit(&toks[k])).collect();
@@ -793,7 +836,11 @@ fn render_number(sec: &Section, x: f64, minus: bool) -> String {
     }
 
     let fill_int = |out: &mut Vec<String>, int_str: &str| {
-        let digits: Vec<u8> = if int_str == "0" { Vec::new() } else { int_str.bytes().collect() };
+        let digits: Vec<u8> = if int_str == "0" {
+            Vec::new()
+        } else {
+            int_str.bytes().collect()
+        };
         if int_ph.is_empty() {
             if !digits.is_empty() && !frac_ph.is_empty() {
                 // No integer placeholder: the digits go just before the decimal point.
@@ -881,7 +928,9 @@ fn render_number(sec: &Section, x: f64, minus: bool) -> String {
         }
         fill_int(&mut out, &int_s);
         fill_frac(&mut out, &frac_s);
-        let exp_ph: Vec<usize> = (ea + 1..toks.len()).filter(|&j| is_digit(&toks[j])).collect();
+        let exp_ph: Vec<usize> = (ea + 1..toks.len())
+            .filter(|&j| is_digit(&toks[j]))
+            .collect();
         let sign = if e < 0 {
             "-"
         } else if plus {
@@ -966,7 +1015,11 @@ fn render_fraction(toks: &[Tok], sl: usize, x: f64, out: &mut [String]) -> Optio
         num = 0;
     }
     let num_width = sl - ns;
-    let den_width = if fixed_den.is_some() { fixed_len } else { de - sl - 1 };
+    let den_width = if fixed_den.is_some() {
+        fixed_len
+    } else {
+        de - sl - 1
+    };
     for slot in out.iter_mut().take(de.max(sl + 2).min(toks.len())).skip(ns) {
         slot.clear();
     }
@@ -991,7 +1044,11 @@ fn render_fraction(toks: &[Tok], sl: usize, x: f64, out: &mut [String]) -> Optio
         };
         out[sl] = "/".to_string();
         let right = den_width.saturating_sub(d.len());
-        let d = if fixed_den.is_none() && kind(sl + 1) == b'?' { format!("{d}{}", " ".repeat(right)) } else { d };
+        let d = if fixed_den.is_none() && kind(sl + 1) == b'?' {
+            format!("{d}{}", " ".repeat(right))
+        } else {
+            d
+        };
         if sl + 1 < out.len() {
             out[sl + 1] = d;
         } else {
@@ -1052,8 +1109,17 @@ fn render_date(sec: &Section, serial: f64) -> String {
     if !(0.0..date::MAX_SERIAL + 1.0).contains(&serial) {
         return "########".to_string();
     }
-    let frac_digits =
-        sec.toks.iter().filter_map(|t| if let Tok::FracSec(n) = t { Some(*n) } else { None }).max();
+    let frac_digits = sec
+        .toks
+        .iter()
+        .filter_map(|t| {
+            if let Tok::FracSec(n) = t {
+                Some(*n)
+            } else {
+                None
+            }
+        })
+        .max();
     let scale = 10f64.powi(frac_digits.unwrap_or(0) as i32);
     // Round to the precision on show so that 23:59:59.7 carries into the next day.
     let total = (serial * 86_400.0 * scale).round() / scale;
@@ -1166,12 +1232,18 @@ pub fn format_kind(code: &str) -> FormatKind {
         Kind::General => FormatKind::General,
         Kind::Text => FormatKind::Text,
         Kind::Date => {
-            let has_date =
-                sec.toks.iter().any(|t| matches!(t, Tok::Year(_) | Tok::Month(_) | Tok::Day(_)));
+            let has_date = sec
+                .toks
+                .iter()
+                .any(|t| matches!(t, Tok::Year(_) | Tok::Month(_) | Tok::Day(_)));
             let has_time = sec.toks.iter().any(|t| {
                 matches!(
                     t,
-                    Tok::Hour(_) | Tok::Minute(_) | Tok::Second(_) | Tok::AmPm(_) | Tok::Elapsed(..)
+                    Tok::Hour(_)
+                        | Tok::Minute(_)
+                        | Tok::Second(_)
+                        | Tok::AmPm(_)
+                        | Tok::Elapsed(..)
                 )
             });
             match (has_date, has_time) {
@@ -1196,13 +1268,20 @@ pub fn format_kind(code: &str) -> FormatKind {
 
 /// True for formats that show a date, a time or both.
 pub fn is_date_format(code: &str) -> bool {
-    matches!(format_kind(code), FormatKind::Date | FormatKind::Time | FormatKind::DateTime)
+    matches!(
+        format_kind(code),
+        FormatKind::Date | FormatKind::Time | FormatKind::DateTime
+    )
 }
 
 /// Adds (`delta > 0`) or removes (`delta < 0`) one decimal place in a format code.
 pub fn adjust_decimals(code: &str, delta: i32) -> String {
     if is_general(code) {
-        return if delta > 0 { "0.0".to_string() } else { "0".to_string() };
+        return if delta > 0 {
+            "0.0".to_string()
+        } else {
+            "0".to_string()
+        };
     }
     if is_date_format(code) || format_kind(code) == FormatKind::Text {
         return code.to_string();
@@ -1429,7 +1508,10 @@ mod tests {
         assert_eq!(f(1234.5, "#,##0.00 \"kg\""), "1,234.50 kg");
         assert_eq!(f(1234.5, "[$€-407]#,##0.00"), "€1,234.50");
         assert_eq!(f(-3.0, "[Red]0").as_str(), "-3");
-        assert_eq!(format_number(-3.0, "0;[Red]0").color, Some(Rgb(220, 38, 38)));
+        assert_eq!(
+            format_number(-3.0, "0;[Red]0").color,
+            Some(Rgb(220, 38, 38))
+        );
         assert_eq!(f(150.0, "[>100]\"big\";\"small\""), "big");
         assert_eq!(f(50.0, "[>100]\"big\";\"small\""), "small");
         assert_eq!(f(5.0, "#,##0_);(#,##0)"), "5 ");
@@ -1449,7 +1531,10 @@ mod tests {
         assert_eq!(f(0.0, "h:mm AM/PM"), "12:00 AM");
         assert_eq!(f(1.5, "[h]:mm"), "36:00");
         assert_eq!(f(0.5 + 0.5 / 86_400.0, "hh:mm:ss.0"), "12:00:00.5");
-        assert_eq!(f(d + 0.999_999, "yyyy-mm-dd hh:mm:ss"), "2024-03-01 00:00:00");
+        assert_eq!(
+            f(d + 0.999_999, "yyyy-mm-dd hh:mm:ss"),
+            "2024-03-01 00:00:00"
+        );
         assert_eq!(f(-1.0, "yyyy-mm-dd"), "########");
         assert_eq!(f(d, "mmm yyyy"), "Feb 2024");
     }
@@ -1468,7 +1553,10 @@ mod tests {
     #[test]
     fn text_and_kinds() {
         assert_eq!(format_value(&Value::text("abc"), "0.00").text, "abc");
-        assert_eq!(format_value(&Value::text("abc"), "\"<\"@\">\"").text, "<abc>");
+        assert_eq!(
+            format_value(&Value::text("abc"), "\"<\"@\">\"").text,
+            "<abc>"
+        );
         assert_eq!(format_value(&Value::Bool(true), "0.00").text, "TRUE");
         assert_eq!(format_kind("0.00"), FormatKind::Number);
         assert_eq!(format_kind("0%"), FormatKind::Percent);
@@ -1489,7 +1577,10 @@ mod tests {
         assert_eq!(adjust_decimals("0", 1), "0.0");
         assert_eq!(adjust_decimals("#,##0", 1), "#,##0.0");
         assert_eq!(adjust_decimals("0%", 1), "0.0%");
-        assert_eq!(adjust_decimals("$#,##0.00;($#,##0.00)", -1), "$#,##0.0;($#,##0.0)");
+        assert_eq!(
+            adjust_decimals("$#,##0.00;($#,##0.00)", -1),
+            "$#,##0.0;($#,##0.0)"
+        );
         assert_eq!(adjust_decimals("yyyy-mm-dd", 1), "yyyy-mm-dd");
     }
 

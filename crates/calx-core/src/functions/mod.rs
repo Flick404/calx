@@ -91,6 +91,10 @@ pub const XLFN: u8 = 2;
 /// Written as `_xlfn._xlws.NAME` in .xlsx files.
 pub const XLWS: u8 = 4;
 
+/// The function works on whole ranges in any kind of formula, so array
+/// arithmetic inside its arguments does not make the formula an array formula.
+pub const ARRAY_NATIVE: u8 = 8;
+
 /// For `max_args`: any number of arguments.
 pub const VAR: u8 = u8::MAX;
 /// For `arrays`: every parameter takes ranges and arrays whole.
@@ -229,7 +233,11 @@ fn registry() -> &'static HashMap<&'static str, &'static FuncSpec> {
         for table in TABLES {
             for spec in table.iter() {
                 let previous = map.insert(spec.name, spec);
-                debug_assert!(previous.is_none(), "function {} is defined twice", spec.name);
+                debug_assert!(
+                    previous.is_none(),
+                    "function {} is defined twice",
+                    spec.name
+                );
             }
         }
         map
@@ -262,11 +270,24 @@ mod tests {
         let specs = all();
         assert!(!specs.is_empty());
         for s in specs {
-            assert_eq!(s.name, s.name.to_uppercase(), "{} must be upper case", s.name);
+            assert_eq!(
+                s.name,
+                s.name.to_uppercase(),
+                "{} must be upper case",
+                s.name
+            );
             assert!(s.min_args <= s.max_args, "{}: min > max", s.name);
-            assert!(s.signature.starts_with(s.name), "{}: signature must start with the name", s.name);
+            assert!(
+                s.signature.starts_with(s.name),
+                "{}: signature must start with the name",
+                s.name
+            );
             assert!(!s.summary.is_empty(), "{}: missing summary", s.name);
-            assert!(s.summary.ends_with('.'), "{}: summary should be a sentence", s.name);
+            assert!(
+                s.summary.ends_with('.'),
+                "{}: summary should be a sentence",
+                s.name
+            );
         }
     }
 

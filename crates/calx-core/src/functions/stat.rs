@@ -127,7 +127,11 @@ fn countif(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 }
 
 /// Numbers of `target` at the positions where every criterion holds.
-fn matched_numbers(c: &EvalCtx, target: &Operand, pairs: &[Operand]) -> Result<Vec<f64>, ErrorKind> {
+fn matched_numbers(
+    c: &EvalCtx,
+    target: &Operand,
+    pairs: &[Operand],
+) -> Result<Vec<f64>, ErrorKind> {
     let set = CriteriaSet::new(c, pairs)?;
     let grid = Grid::new(target);
     let mut out = Vec::new();
@@ -195,7 +199,11 @@ fn median(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     if n == 0 {
         return Err(ErrorKind::Num);
     }
-    num(if n % 2 == 1 { xs[n / 2] } else { (xs[n / 2 - 1] + xs[n / 2]) / 2.0 })
+    num(if n % 2 == 1 {
+        xs[n / 2]
+    } else {
+        (xs[n / 2 - 1] + xs[n / 2]) / 2.0
+    })
 }
 
 fn mode(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -288,7 +296,11 @@ fn rank_impl(c: &EvalCtx, a: &[Operand], average: bool) -> FnResult {
         .filter(|v| !nearly_equal(**v, x) && if ascending { **v < x } else { **v > x })
         .count();
     let rank = ahead as f64 + 1.0;
-    num(if average { rank + (ties as f64 - 1.0) / 2.0 } else { rank })
+    num(if average {
+        rank + (ties as f64 - 1.0) / 2.0
+    } else {
+        rank
+    })
 }
 
 fn rank(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -307,7 +319,11 @@ pub(crate) fn percentile_inc(xs: &[f64], k: f64) -> Result<f64, ErrorKind> {
     let pos = k * (xs.len() - 1) as f64;
     let lo = pos.floor() as usize;
     let frac = pos - lo as f64;
-    Ok(if lo + 1 < xs.len() { xs[lo] + frac * (xs[lo + 1] - xs[lo]) } else { xs[lo] })
+    Ok(if lo + 1 < xs.len() {
+        xs[lo] + frac * (xs[lo + 1] - xs[lo])
+    } else {
+        xs[lo]
+    })
 }
 
 fn percentile_exc(xs: &[f64], k: f64) -> Result<f64, ErrorKind> {
@@ -320,7 +336,11 @@ fn percentile_exc(xs: &[f64], k: f64) -> Result<f64, ErrorKind> {
     }
     let lo = pos.floor() as usize;
     let frac = pos - lo as f64;
-    Ok(if lo < xs.len() { xs[lo - 1] + frac * (xs[lo] - xs[lo - 1]) } else { xs[lo - 1] })
+    Ok(if lo < xs.len() {
+        xs[lo - 1] + frac * (xs[lo] - xs[lo - 1])
+    } else {
+        xs[lo - 1]
+    })
 }
 
 fn percentile(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -374,7 +394,10 @@ fn percentrank_impl(c: &EvalCtx, a: &[Operand], exclusive: bool) -> FnResult {
             below / (n as f64 - 1.0)
         }
     };
-    let below = xs.iter().filter(|v| **v < x && !nearly_equal(**v, x)).count();
+    let below = xs
+        .iter()
+        .filter(|v| **v < x && !nearly_equal(**v, x))
+        .count();
     let r = if xs.iter().any(|v| nearly_equal(*v, x)) {
         scale(below as f64)
     } else {
@@ -417,7 +440,14 @@ pub(crate) fn fit(pairs: &[(f64, f64)]) -> Result<Fit, ErrorKind> {
         syy += (y - mean_y) * (y - mean_y);
         sxy += (x - mean_x) * (y - mean_y);
     }
-    Ok(Fit { n, mean_x, mean_y, sxx, syy, sxy })
+    Ok(Fit {
+        n,
+        mean_x,
+        mean_y,
+        sxx,
+        syy,
+        sxy,
+    })
 }
 
 fn correl(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -480,7 +510,9 @@ fn steyx(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     if f.n < 3.0 {
         return Err(ErrorKind::Div0);
     }
-    num(((f.syy - f.sxy * f.sxy / f.sxx) / (f.n - 2.0)).max(0.0).sqrt())
+    num(((f.syy - f.sxy * f.sxy / f.sxx) / (f.n - 2.0))
+        .max(0.0)
+        .sqrt())
 }
 
 fn geomean(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -592,70 +624,730 @@ const PAIRS_EVEN: u32 = 0x5555_5555;
 const TARGET_THEN_PAIRS: u32 = 0xAAAA_AAAB;
 
 pub(crate) static FUNCS: &[FuncSpec] = &[
-    func!("AVERAGE", 1, VAR, ALL, 0, Statistical, average, "AVERAGE(number1, [number2], ...)", "Gives the arithmetic mean of numbers."),
-    func!("AVERAGEA", 1, VAR, ALL, 0, Statistical, averagea, "AVERAGEA(value1, [value2], ...)", "Gives the mean, counting text and FALSE as 0 and TRUE as 1."),
-    func!("AVERAGEIF", 2, 3, arg(0) | arg(2), 0, Statistical, averageif, "AVERAGEIF(range, criteria, [average_range])", "Averages the cells that meet a condition."),
-    func!("AVERAGEIFS", 3, VAR, TARGET_THEN_PAIRS, 0, Statistical, averageifs, "AVERAGEIFS(average_range, range1, criteria1, [range2, criteria2], ...)", "Averages the cells that meet every one of several conditions."),
-    func!("COUNT", 1, VAR, ALL, 0, Statistical, count, "COUNT(value1, [value2], ...)", "Counts the cells that hold numbers."),
-    func!("COUNTA", 1, VAR, ALL, 0, Statistical, counta, "COUNTA(value1, [value2], ...)", "Counts the cells that are not empty."),
-    func!("COUNTBLANK", 1, 1, ALL, 0, Statistical, countblank, "COUNTBLANK(range)", "Counts the empty cells in a range."),
-    func!("COUNTIF", 2, 2, arg(0), 0, Statistical, countif, "COUNTIF(range, criteria)", "Counts the cells that meet a condition."),
-    func!("COUNTIFS", 2, VAR, PAIRS_EVEN, 0, Statistical, countif, "COUNTIFS(range1, criteria1, [range2, criteria2], ...)", "Counts the cells that meet every one of several conditions."),
-    func!("MAX", 1, VAR, ALL, 0, Statistical, max, "MAX(number1, [number2], ...)", "Gives the largest number."),
-    func!("MIN", 1, VAR, ALL, 0, Statistical, min, "MIN(number1, [number2], ...)", "Gives the smallest number."),
-    func!("MAXA", 1, VAR, ALL, 0, Statistical, maxa, "MAXA(value1, [value2], ...)", "Gives the largest value, counting text and FALSE as 0 and TRUE as 1."),
-    func!("MINA", 1, VAR, ALL, 0, Statistical, mina, "MINA(value1, [value2], ...)", "Gives the smallest value, counting text and FALSE as 0 and TRUE as 1."),
-    func!("MAXIFS", 3, VAR, TARGET_THEN_PAIRS, XLFN, Statistical, maxifs, "MAXIFS(max_range, range1, criteria1, [range2, criteria2], ...)", "Gives the largest of the cells that meet every condition."),
-    func!("MINIFS", 3, VAR, TARGET_THEN_PAIRS, XLFN, Statistical, minifs, "MINIFS(min_range, range1, criteria1, [range2, criteria2], ...)", "Gives the smallest of the cells that meet every condition."),
-    func!("MEDIAN", 1, VAR, ALL, 0, Statistical, median, "MEDIAN(number1, [number2], ...)", "Gives the middle value of a set of numbers."),
-    func!("MODE", 1, VAR, ALL, 0, Statistical, mode, "MODE(number1, [number2], ...)", "Gives the value that occurs most often."),
-    func!("MODE.SNGL", 1, VAR, ALL, XLFN, Statistical, mode, "MODE.SNGL(number1, [number2], ...)", "Gives the value that occurs most often."),
-    func!("VAR", 1, VAR, ALL, 0, Statistical, var_s, "VAR(number1, [number2], ...)", "Estimates variance from a sample."),
-    func!("VAR.S", 1, VAR, ALL, XLFN, Statistical, var_s, "VAR.S(number1, [number2], ...)", "Estimates variance from a sample."),
-    func!("VARP", 1, VAR, ALL, 0, Statistical, var_p, "VARP(number1, [number2], ...)", "Gives the variance of a whole population."),
-    func!("VAR.P", 1, VAR, ALL, XLFN, Statistical, var_p, "VAR.P(number1, [number2], ...)", "Gives the variance of a whole population."),
-    func!("VARA", 1, VAR, ALL, 0, Statistical, vara, "VARA(value1, [value2], ...)", "Estimates variance from a sample, counting text and logical values."),
-    func!("VARPA", 1, VAR, ALL, 0, Statistical, varpa, "VARPA(value1, [value2], ...)", "Gives the variance of a population, counting text and logical values."),
-    func!("STDEV", 1, VAR, ALL, 0, Statistical, stdev_s, "STDEV(number1, [number2], ...)", "Estimates standard deviation from a sample."),
-    func!("STDEV.S", 1, VAR, ALL, XLFN, Statistical, stdev_s, "STDEV.S(number1, [number2], ...)", "Estimates standard deviation from a sample."),
-    func!("STDEVP", 1, VAR, ALL, 0, Statistical, stdev_p, "STDEVP(number1, [number2], ...)", "Gives the standard deviation of a whole population."),
-    func!("STDEV.P", 1, VAR, ALL, XLFN, Statistical, stdev_p, "STDEV.P(number1, [number2], ...)", "Gives the standard deviation of a whole population."),
-    func!("STDEVA", 1, VAR, ALL, 0, Statistical, stdeva, "STDEVA(value1, [value2], ...)", "Estimates standard deviation from a sample, counting text and logical values."),
-    func!("STDEVPA", 1, VAR, ALL, 0, Statistical, stdevpa, "STDEVPA(value1, [value2], ...)", "Gives the standard deviation of a population, counting text and logical values."),
-    func!("LARGE", 2, 2, arg(0), 0, Statistical, large, "LARGE(array, k)", "Gives the k-th largest value."),
-    func!("SMALL", 2, 2, arg(0), 0, Statistical, small, "SMALL(array, k)", "Gives the k-th smallest value."),
-    func!("RANK", 2, 3, arg(1), 0, Statistical, rank, "RANK(number, ref, [order])", "Gives the rank of a number in a list."),
-    func!("RANK.EQ", 2, 3, arg(1), XLFN, Statistical, rank, "RANK.EQ(number, ref, [order])", "Gives the rank of a number in a list; ties share the top rank."),
-    func!("RANK.AVG", 2, 3, arg(1), XLFN, Statistical, rank_avg, "RANK.AVG(number, ref, [order])", "Gives the rank of a number in a list; ties share the average rank."),
-    func!("PERCENTILE", 2, 2, arg(0), 0, Statistical, percentile, "PERCENTILE(array, k)", "Gives the k-th percentile, k from 0 to 1."),
-    func!("PERCENTILE.INC", 2, 2, arg(0), XLFN, Statistical, percentile, "PERCENTILE.INC(array, k)", "Gives the k-th percentile, k from 0 to 1 inclusive."),
-    func!("PERCENTILE.EXC", 2, 2, arg(0), XLFN, Statistical, percentile_exc_fn, "PERCENTILE.EXC(array, k)", "Gives the k-th percentile, k strictly between 0 and 1."),
-    func!("QUARTILE", 2, 2, arg(0), 0, Statistical, quartile, "QUARTILE(array, quart)", "Gives a quartile of a data set (0 to 4)."),
-    func!("QUARTILE.INC", 2, 2, arg(0), XLFN, Statistical, quartile, "QUARTILE.INC(array, quart)", "Gives a quartile of a data set (0 to 4)."),
-    func!("QUARTILE.EXC", 2, 2, arg(0), XLFN, Statistical, quartile_exc, "QUARTILE.EXC(array, quart)", "Gives a quartile of a data set (1 to 3), exclusive method."),
-    func!("PERCENTRANK", 2, 3, arg(0), 0, Statistical, percentrank, "PERCENTRANK(array, x, [significance])", "Gives the rank of a value as a fraction of the data set."),
-    func!("PERCENTRANK.INC", 2, 3, arg(0), XLFN, Statistical, percentrank, "PERCENTRANK.INC(array, x, [significance])", "Gives the rank of a value as a fraction of the data set, 0 to 1 inclusive."),
-    func!("PERCENTRANK.EXC", 2, 3, arg(0), XLFN, Statistical, percentrank_exc, "PERCENTRANK.EXC(array, x, [significance])", "Gives the rank of a value as a fraction of the data set, exclusive method."),
-    func!("CORREL", 2, 2, ALL, 0, Statistical, correl, "CORREL(array1, array2)", "Gives the correlation coefficient of two data sets."),
-    func!("PEARSON", 2, 2, ALL, 0, Statistical, correl, "PEARSON(array1, array2)", "Gives the Pearson correlation coefficient of two data sets."),
-    func!("RSQ", 2, 2, ALL, 0, Statistical, rsq, "RSQ(known_ys, known_xs)", "Gives the square of the correlation coefficient."),
-    func!("COVAR", 2, 2, ALL, 0, Statistical, covariance_p, "COVAR(array1, array2)", "Gives the population covariance of two data sets."),
-    func!("COVARIANCE.P", 2, 2, ALL, XLFN, Statistical, covariance_p, "COVARIANCE.P(array1, array2)", "Gives the population covariance of two data sets."),
-    func!("COVARIANCE.S", 2, 2, ALL, XLFN, Statistical, covariance_s, "COVARIANCE.S(array1, array2)", "Gives the sample covariance of two data sets."),
-    func!("SLOPE", 2, 2, ALL, 0, Statistical, slope, "SLOPE(known_ys, known_xs)", "Gives the slope of the best-fit line."),
-    func!("INTERCEPT", 2, 2, ALL, 0, Statistical, intercept, "INTERCEPT(known_ys, known_xs)", "Gives where the best-fit line crosses the y-axis."),
-    func!("FORECAST", 3, 3, arg(1) | arg(2), 0, Statistical, forecast, "FORECAST(x, known_ys, known_xs)", "Predicts a value along the best-fit line."),
-    func!("FORECAST.LINEAR", 3, 3, arg(1) | arg(2), XLFN, Statistical, forecast, "FORECAST.LINEAR(x, known_ys, known_xs)", "Predicts a value along the best-fit line."),
-    func!("STEYX", 2, 2, ALL, 0, Statistical, steyx, "STEYX(known_ys, known_xs)", "Gives the standard error of the predicted y values."),
-    func!("GEOMEAN", 1, VAR, ALL, 0, Statistical, geomean, "GEOMEAN(number1, [number2], ...)", "Gives the geometric mean of positive numbers."),
-    func!("HARMEAN", 1, VAR, ALL, 0, Statistical, harmean, "HARMEAN(number1, [number2], ...)", "Gives the harmonic mean of positive numbers."),
-    func!("AVEDEV", 1, VAR, ALL, 0, Statistical, avedev, "AVEDEV(number1, [number2], ...)", "Gives the average distance of numbers from their mean."),
-    func!("DEVSQ", 1, VAR, ALL, 0, Statistical, devsq, "DEVSQ(number1, [number2], ...)", "Adds the squared deviations of numbers from their mean."),
-    func!("SKEW", 1, VAR, ALL, 0, Statistical, skew, "SKEW(number1, [number2], ...)", "Gives the skewness of a sample."),
-    func!("SKEW.P", 1, VAR, ALL, XLFN, Statistical, skew_p, "SKEW.P(number1, [number2], ...)", "Gives the skewness of a population."),
-    func!("KURT", 1, VAR, ALL, 0, Statistical, kurt, "KURT(number1, [number2], ...)", "Gives the kurtosis of a data set."),
-    func!("STANDARDIZE", 3, 3, NONE, 0, Statistical, standardize, "STANDARDIZE(x, mean, standard_dev)", "Converts a value to a z-score."),
-    func!("TRIMMEAN", 2, 2, arg(0), 0, Statistical, trimmean, "TRIMMEAN(array, percent)", "Gives the mean after dropping a share of the highest and lowest values."),
-    func!("FISHER", 1, 1, NONE, 0, Statistical, fisher, "FISHER(x)", "Gives the Fisher transformation of a value."),
-    func!("FISHERINV", 1, 1, NONE, 0, Statistical, fisherinv, "FISHERINV(y)", "Gives the inverse of the Fisher transformation."),
+    func!(
+        "AVERAGE",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        average,
+        "AVERAGE(number1, [number2], ...)",
+        "Gives the arithmetic mean of numbers."
+    ),
+    func!(
+        "AVERAGEA",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        averagea,
+        "AVERAGEA(value1, [value2], ...)",
+        "Gives the mean, counting text and FALSE as 0 and TRUE as 1."
+    ),
+    func!(
+        "AVERAGEIF",
+        2,
+        3,
+        arg(0) | arg(2),
+        0,
+        Statistical,
+        averageif,
+        "AVERAGEIF(range, criteria, [average_range])",
+        "Averages the cells that meet a condition."
+    ),
+    func!(
+        "AVERAGEIFS",
+        3,
+        VAR,
+        TARGET_THEN_PAIRS,
+        0,
+        Statistical,
+        averageifs,
+        "AVERAGEIFS(average_range, range1, criteria1, [range2, criteria2], ...)",
+        "Averages the cells that meet every one of several conditions."
+    ),
+    func!(
+        "COUNT",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        count,
+        "COUNT(value1, [value2], ...)",
+        "Counts the cells that hold numbers."
+    ),
+    func!(
+        "COUNTA",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        counta,
+        "COUNTA(value1, [value2], ...)",
+        "Counts the cells that are not empty."
+    ),
+    func!(
+        "COUNTBLANK",
+        1,
+        1,
+        ALL,
+        0,
+        Statistical,
+        countblank,
+        "COUNTBLANK(range)",
+        "Counts the empty cells in a range."
+    ),
+    func!(
+        "COUNTIF",
+        2,
+        2,
+        arg(0),
+        0,
+        Statistical,
+        countif,
+        "COUNTIF(range, criteria)",
+        "Counts the cells that meet a condition."
+    ),
+    func!(
+        "COUNTIFS",
+        2,
+        VAR,
+        PAIRS_EVEN,
+        0,
+        Statistical,
+        countif,
+        "COUNTIFS(range1, criteria1, [range2, criteria2], ...)",
+        "Counts the cells that meet every one of several conditions."
+    ),
+    func!(
+        "MAX",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        max,
+        "MAX(number1, [number2], ...)",
+        "Gives the largest number."
+    ),
+    func!(
+        "MIN",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        min,
+        "MIN(number1, [number2], ...)",
+        "Gives the smallest number."
+    ),
+    func!(
+        "MAXA",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        maxa,
+        "MAXA(value1, [value2], ...)",
+        "Gives the largest value, counting text and FALSE as 0 and TRUE as 1."
+    ),
+    func!(
+        "MINA",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        mina,
+        "MINA(value1, [value2], ...)",
+        "Gives the smallest value, counting text and FALSE as 0 and TRUE as 1."
+    ),
+    func!(
+        "MAXIFS",
+        3,
+        VAR,
+        TARGET_THEN_PAIRS,
+        XLFN,
+        Statistical,
+        maxifs,
+        "MAXIFS(max_range, range1, criteria1, [range2, criteria2], ...)",
+        "Gives the largest of the cells that meet every condition."
+    ),
+    func!(
+        "MINIFS",
+        3,
+        VAR,
+        TARGET_THEN_PAIRS,
+        XLFN,
+        Statistical,
+        minifs,
+        "MINIFS(min_range, range1, criteria1, [range2, criteria2], ...)",
+        "Gives the smallest of the cells that meet every condition."
+    ),
+    func!(
+        "MEDIAN",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        median,
+        "MEDIAN(number1, [number2], ...)",
+        "Gives the middle value of a set of numbers."
+    ),
+    func!(
+        "MODE",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        mode,
+        "MODE(number1, [number2], ...)",
+        "Gives the value that occurs most often."
+    ),
+    func!(
+        "MODE.SNGL",
+        1,
+        VAR,
+        ALL,
+        XLFN,
+        Statistical,
+        mode,
+        "MODE.SNGL(number1, [number2], ...)",
+        "Gives the value that occurs most often."
+    ),
+    func!(
+        "VAR",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        var_s,
+        "VAR(number1, [number2], ...)",
+        "Estimates variance from a sample."
+    ),
+    func!(
+        "VAR.S",
+        1,
+        VAR,
+        ALL,
+        XLFN,
+        Statistical,
+        var_s,
+        "VAR.S(number1, [number2], ...)",
+        "Estimates variance from a sample."
+    ),
+    func!(
+        "VARP",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        var_p,
+        "VARP(number1, [number2], ...)",
+        "Gives the variance of a whole population."
+    ),
+    func!(
+        "VAR.P",
+        1,
+        VAR,
+        ALL,
+        XLFN,
+        Statistical,
+        var_p,
+        "VAR.P(number1, [number2], ...)",
+        "Gives the variance of a whole population."
+    ),
+    func!(
+        "VARA",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        vara,
+        "VARA(value1, [value2], ...)",
+        "Estimates variance from a sample, counting text and logical values."
+    ),
+    func!(
+        "VARPA",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        varpa,
+        "VARPA(value1, [value2], ...)",
+        "Gives the variance of a population, counting text and logical values."
+    ),
+    func!(
+        "STDEV",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        stdev_s,
+        "STDEV(number1, [number2], ...)",
+        "Estimates standard deviation from a sample."
+    ),
+    func!(
+        "STDEV.S",
+        1,
+        VAR,
+        ALL,
+        XLFN,
+        Statistical,
+        stdev_s,
+        "STDEV.S(number1, [number2], ...)",
+        "Estimates standard deviation from a sample."
+    ),
+    func!(
+        "STDEVP",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        stdev_p,
+        "STDEVP(number1, [number2], ...)",
+        "Gives the standard deviation of a whole population."
+    ),
+    func!(
+        "STDEV.P",
+        1,
+        VAR,
+        ALL,
+        XLFN,
+        Statistical,
+        stdev_p,
+        "STDEV.P(number1, [number2], ...)",
+        "Gives the standard deviation of a whole population."
+    ),
+    func!(
+        "STDEVA",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        stdeva,
+        "STDEVA(value1, [value2], ...)",
+        "Estimates standard deviation from a sample, counting text and logical values."
+    ),
+    func!(
+        "STDEVPA",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        stdevpa,
+        "STDEVPA(value1, [value2], ...)",
+        "Gives the standard deviation of a population, counting text and logical values."
+    ),
+    func!(
+        "LARGE",
+        2,
+        2,
+        arg(0),
+        0,
+        Statistical,
+        large,
+        "LARGE(array, k)",
+        "Gives the k-th largest value."
+    ),
+    func!(
+        "SMALL",
+        2,
+        2,
+        arg(0),
+        0,
+        Statistical,
+        small,
+        "SMALL(array, k)",
+        "Gives the k-th smallest value."
+    ),
+    func!(
+        "RANK",
+        2,
+        3,
+        arg(1),
+        0,
+        Statistical,
+        rank,
+        "RANK(number, ref, [order])",
+        "Gives the rank of a number in a list."
+    ),
+    func!(
+        "RANK.EQ",
+        2,
+        3,
+        arg(1),
+        XLFN,
+        Statistical,
+        rank,
+        "RANK.EQ(number, ref, [order])",
+        "Gives the rank of a number in a list; ties share the top rank."
+    ),
+    func!(
+        "RANK.AVG",
+        2,
+        3,
+        arg(1),
+        XLFN,
+        Statistical,
+        rank_avg,
+        "RANK.AVG(number, ref, [order])",
+        "Gives the rank of a number in a list; ties share the average rank."
+    ),
+    func!(
+        "PERCENTILE",
+        2,
+        2,
+        arg(0),
+        0,
+        Statistical,
+        percentile,
+        "PERCENTILE(array, k)",
+        "Gives the k-th percentile, k from 0 to 1."
+    ),
+    func!(
+        "PERCENTILE.INC",
+        2,
+        2,
+        arg(0),
+        XLFN,
+        Statistical,
+        percentile,
+        "PERCENTILE.INC(array, k)",
+        "Gives the k-th percentile, k from 0 to 1 inclusive."
+    ),
+    func!(
+        "PERCENTILE.EXC",
+        2,
+        2,
+        arg(0),
+        XLFN,
+        Statistical,
+        percentile_exc_fn,
+        "PERCENTILE.EXC(array, k)",
+        "Gives the k-th percentile, k strictly between 0 and 1."
+    ),
+    func!(
+        "QUARTILE",
+        2,
+        2,
+        arg(0),
+        0,
+        Statistical,
+        quartile,
+        "QUARTILE(array, quart)",
+        "Gives a quartile of a data set (0 to 4)."
+    ),
+    func!(
+        "QUARTILE.INC",
+        2,
+        2,
+        arg(0),
+        XLFN,
+        Statistical,
+        quartile,
+        "QUARTILE.INC(array, quart)",
+        "Gives a quartile of a data set (0 to 4)."
+    ),
+    func!(
+        "QUARTILE.EXC",
+        2,
+        2,
+        arg(0),
+        XLFN,
+        Statistical,
+        quartile_exc,
+        "QUARTILE.EXC(array, quart)",
+        "Gives a quartile of a data set (1 to 3), exclusive method."
+    ),
+    func!(
+        "PERCENTRANK",
+        2,
+        3,
+        arg(0),
+        0,
+        Statistical,
+        percentrank,
+        "PERCENTRANK(array, x, [significance])",
+        "Gives the rank of a value as a fraction of the data set."
+    ),
+    func!(
+        "PERCENTRANK.INC",
+        2,
+        3,
+        arg(0),
+        XLFN,
+        Statistical,
+        percentrank,
+        "PERCENTRANK.INC(array, x, [significance])",
+        "Gives the rank of a value as a fraction of the data set, 0 to 1 inclusive."
+    ),
+    func!(
+        "PERCENTRANK.EXC",
+        2,
+        3,
+        arg(0),
+        XLFN,
+        Statistical,
+        percentrank_exc,
+        "PERCENTRANK.EXC(array, x, [significance])",
+        "Gives the rank of a value as a fraction of the data set, exclusive method."
+    ),
+    func!(
+        "CORREL",
+        2,
+        2,
+        ALL,
+        0,
+        Statistical,
+        correl,
+        "CORREL(array1, array2)",
+        "Gives the correlation coefficient of two data sets."
+    ),
+    func!(
+        "PEARSON",
+        2,
+        2,
+        ALL,
+        0,
+        Statistical,
+        correl,
+        "PEARSON(array1, array2)",
+        "Gives the Pearson correlation coefficient of two data sets."
+    ),
+    func!(
+        "RSQ",
+        2,
+        2,
+        ALL,
+        0,
+        Statistical,
+        rsq,
+        "RSQ(known_ys, known_xs)",
+        "Gives the square of the correlation coefficient."
+    ),
+    func!(
+        "COVAR",
+        2,
+        2,
+        ALL,
+        0,
+        Statistical,
+        covariance_p,
+        "COVAR(array1, array2)",
+        "Gives the population covariance of two data sets."
+    ),
+    func!(
+        "COVARIANCE.P",
+        2,
+        2,
+        ALL,
+        XLFN,
+        Statistical,
+        covariance_p,
+        "COVARIANCE.P(array1, array2)",
+        "Gives the population covariance of two data sets."
+    ),
+    func!(
+        "COVARIANCE.S",
+        2,
+        2,
+        ALL,
+        XLFN,
+        Statistical,
+        covariance_s,
+        "COVARIANCE.S(array1, array2)",
+        "Gives the sample covariance of two data sets."
+    ),
+    func!(
+        "SLOPE",
+        2,
+        2,
+        ALL,
+        0,
+        Statistical,
+        slope,
+        "SLOPE(known_ys, known_xs)",
+        "Gives the slope of the best-fit line."
+    ),
+    func!(
+        "INTERCEPT",
+        2,
+        2,
+        ALL,
+        0,
+        Statistical,
+        intercept,
+        "INTERCEPT(known_ys, known_xs)",
+        "Gives where the best-fit line crosses the y-axis."
+    ),
+    func!(
+        "FORECAST",
+        3,
+        3,
+        arg(1) | arg(2),
+        0,
+        Statistical,
+        forecast,
+        "FORECAST(x, known_ys, known_xs)",
+        "Predicts a value along the best-fit line."
+    ),
+    func!(
+        "FORECAST.LINEAR",
+        3,
+        3,
+        arg(1) | arg(2),
+        XLFN,
+        Statistical,
+        forecast,
+        "FORECAST.LINEAR(x, known_ys, known_xs)",
+        "Predicts a value along the best-fit line."
+    ),
+    func!(
+        "STEYX",
+        2,
+        2,
+        ALL,
+        0,
+        Statistical,
+        steyx,
+        "STEYX(known_ys, known_xs)",
+        "Gives the standard error of the predicted y values."
+    ),
+    func!(
+        "GEOMEAN",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        geomean,
+        "GEOMEAN(number1, [number2], ...)",
+        "Gives the geometric mean of positive numbers."
+    ),
+    func!(
+        "HARMEAN",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        harmean,
+        "HARMEAN(number1, [number2], ...)",
+        "Gives the harmonic mean of positive numbers."
+    ),
+    func!(
+        "AVEDEV",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        avedev,
+        "AVEDEV(number1, [number2], ...)",
+        "Gives the average distance of numbers from their mean."
+    ),
+    func!(
+        "DEVSQ",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        devsq,
+        "DEVSQ(number1, [number2], ...)",
+        "Adds the squared deviations of numbers from their mean."
+    ),
+    func!(
+        "SKEW",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        skew,
+        "SKEW(number1, [number2], ...)",
+        "Gives the skewness of a sample."
+    ),
+    func!(
+        "SKEW.P",
+        1,
+        VAR,
+        ALL,
+        XLFN,
+        Statistical,
+        skew_p,
+        "SKEW.P(number1, [number2], ...)",
+        "Gives the skewness of a population."
+    ),
+    func!(
+        "KURT",
+        1,
+        VAR,
+        ALL,
+        0,
+        Statistical,
+        kurt,
+        "KURT(number1, [number2], ...)",
+        "Gives the kurtosis of a data set."
+    ),
+    func!(
+        "STANDARDIZE",
+        3,
+        3,
+        NONE,
+        0,
+        Statistical,
+        standardize,
+        "STANDARDIZE(x, mean, standard_dev)",
+        "Converts a value to a z-score."
+    ),
+    func!(
+        "TRIMMEAN",
+        2,
+        2,
+        arg(0),
+        0,
+        Statistical,
+        trimmean,
+        "TRIMMEAN(array, percent)",
+        "Gives the mean after dropping a share of the highest and lowest values."
+    ),
+    func!(
+        "FISHER",
+        1,
+        1,
+        NONE,
+        0,
+        Statistical,
+        fisher,
+        "FISHER(x)",
+        "Gives the Fisher transformation of a value."
+    ),
+    func!(
+        "FISHERINV",
+        1,
+        1,
+        NONE,
+        0,
+        Statistical,
+        fisherinv,
+        "FISHERINV(y)",
+        "Gives the inverse of the Fisher transformation."
+    ),
 ];

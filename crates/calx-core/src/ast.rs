@@ -19,7 +19,12 @@ pub struct CellRef {
 
 impl CellRef {
     pub fn relative(row: u32, col: u32) -> CellRef {
-        CellRef { row, col, abs_row: false, abs_col: false }
+        CellRef {
+            row,
+            col,
+            abs_row: false,
+            abs_col: false,
+        }
     }
 
     fn shifted(&self, dr: i64, dc: i64, rows: bool, cols: bool) -> Option<CellRef> {
@@ -315,10 +320,16 @@ impl Expr {
                         return false;
                     }
                     // Whole-column ranges ignore row edits and vice versa.
-                    if (edit.rows && *kind == RangeKind::Cols) || (!edit.rows && *kind == RangeKind::Rows) {
+                    if (edit.rows && *kind == RangeKind::Cols)
+                        || (!edit.rows && *kind == RangeKind::Rows)
+                    {
                         return false;
                     }
-                    let (x, y) = if edit.rows { (a.row, b.row) } else { (a.col, b.col) };
+                    let (x, y) = if edit.rows {
+                        (a.row, b.row)
+                    } else {
+                        (a.col, b.col)
+                    };
                     let (lo, hi) = (x.min(y), x.max(y));
                     match edit.map_span(lo, hi) {
                         Some((nlo, nhi)) if nlo == lo && nhi == hi => false,
@@ -349,8 +360,14 @@ impl Expr {
     pub fn invalidate_sheet(&mut self, deleted: SheetId) -> bool {
         self.rewrite_refs(&mut |e| {
             let hit = match e {
-                Expr::Cell { sheet: Some(SheetRef::Id(id)), .. }
-                | Expr::Range { sheet: Some(SheetRef::Id(id)), .. } => *id == deleted,
+                Expr::Cell {
+                    sheet: Some(SheetRef::Id(id)),
+                    ..
+                }
+                | Expr::Range {
+                    sheet: Some(SheetRef::Id(id)),
+                    ..
+                } => *id == deleted,
                 _ => false,
             };
             if hit {
@@ -408,7 +425,10 @@ pub fn sheet_name_needs_quotes(name: &str) -> bool {
     if !(first.is_alphabetic() || first == '_') {
         return true;
     }
-    if !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+    if !name
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    {
         return true;
     }
     if name.eq_ignore_ascii_case("true") || name.eq_ignore_ascii_case("false") {

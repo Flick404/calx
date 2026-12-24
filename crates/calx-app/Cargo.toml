@@ -1,0 +1,28 @@
+[package]
+name = "calx-app"
+description = "Calx: a spreadsheet written in Rust. Desktop and web app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories = ["gui"]
+
+[[bin]]
+name = "calx"
+path = "src/main.rs"
+
+[dependencies]
+calx-core = { path = "../calx-core", version = "0.1.0" }
+calx-io = { path = "../calx-io", version = "0.1.0" }
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.18"
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement"] }
+js-sys = "0.3"

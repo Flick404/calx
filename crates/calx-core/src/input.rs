@@ -16,26 +16,47 @@ pub struct Literal {
 /// Interprets text typed into a cell that is not a formula.
 pub fn parse_literal(text: &str) -> Literal {
     if text.is_empty() {
-        return Literal { value: Value::Empty, format: None };
+        return Literal {
+            value: Value::Empty,
+            format: None,
+        };
     }
     if let Some(rest) = text.strip_prefix('\'') {
-        return Literal { value: Value::text(rest), format: None };
+        return Literal {
+            value: Value::text(rest),
+            format: None,
+        };
     }
     let t = text.trim();
     if t.eq_ignore_ascii_case("true") {
-        return Literal { value: Value::Bool(true), format: None };
+        return Literal {
+            value: Value::Bool(true),
+            format: None,
+        };
     }
     if t.eq_ignore_ascii_case("false") {
-        return Literal { value: Value::Bool(false), format: None };
+        return Literal {
+            value: Value::Bool(false),
+            format: None,
+        };
     }
     if t.starts_with('#') {
         if let Some(e) = ErrorKind::parse(t) {
-            return Literal { value: Value::Error(e), format: None };
+            return Literal {
+                value: Value::Error(e),
+                format: None,
+            };
         }
     }
     match text_to_number(t) {
-        Some((n, format)) => Literal { value: Value::Number(n), format },
-        None => Literal { value: Value::text(text), format: None },
+        Some((n, format)) => Literal {
+            value: Value::Number(n),
+            format,
+        },
+        None => Literal {
+            value: Value::text(text),
+            format: None,
+        },
     }
 }
 
@@ -163,7 +184,11 @@ fn parse_plain_number(t: &str) -> Option<(f64, Option<String>)> {
     }
     let decimals = frac_part.map(|f| f.len()).unwrap_or(0);
     let format = if percent {
-        Some(if decimals > 0 { "0.00%".to_string() } else { "0%".to_string() })
+        Some(if decimals > 0 {
+            "0.00%".to_string()
+        } else {
+            "0%".to_string()
+        })
     } else if let Some(sym) = currency {
         Some(if sym == '$' {
             "$#,##0.00".to_string()
@@ -171,7 +196,11 @@ fn parse_plain_number(t: &str) -> Option<(f64, Option<String>)> {
             format!("[${sym}]#,##0.00")
         })
     } else if grouped {
-        Some(if decimals > 0 { "#,##0.00".to_string() } else { "#,##0".to_string() })
+        Some(if decimals > 0 {
+            "#,##0.00".to_string()
+        } else {
+            "#,##0".to_string()
+        })
     } else {
         None
     };
@@ -183,11 +212,15 @@ fn month_from_name(s: &str) -> Option<u32> {
     if lower.len() < 3 {
         return None;
     }
-    date::MONTH_NAMES.iter().position(|m| {
-        let m = m.to_ascii_lowercase();
-        m == lower || (lower.len() == 3 && m.starts_with(&lower)) || (lower == "sept" && m == "september")
-    })
-    .map(|p| p as u32 + 1)
+    date::MONTH_NAMES
+        .iter()
+        .position(|m| {
+            let m = m.to_ascii_lowercase();
+            m == lower
+                || (lower.len() == 3 && m.starts_with(&lower))
+                || (lower == "sept" && m == "september")
+        })
+        .map(|p| p as u32 + 1)
 }
 
 fn expand_year(y: i64, digits: usize) -> Option<i64> {
@@ -199,7 +232,10 @@ fn expand_year(y: i64, digits: usize) -> Option<i64> {
 }
 
 fn valid_date(y: i64, m: u32, d: u32) -> Option<f64> {
-    if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > date::days_in_month(y, m)
+    if !(1900..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || d < 1
+        || d > date::days_in_month(y, m)
     {
         return None;
     }
@@ -223,7 +259,14 @@ fn parse_date(s: &str) -> Option<(f64, &'static str)> {
             }
             if parts[0].len() == 4 {
                 let serial = valid_date(nums[0], nums[1] as u32, nums[2] as u32)?;
-                return Some((serial, if sep == '-' { "yyyy-mm-dd" } else { "yyyy/mm/dd" }));
+                return Some((
+                    serial,
+                    if sep == '-' {
+                        "yyyy-mm-dd"
+                    } else {
+                        "yyyy/mm/dd"
+                    },
+                ));
             }
             if parts[0].len() <= 2 && parts[1].len() <= 2 {
                 let y = expand_year(nums[2], parts[2].len())?;
@@ -234,8 +277,10 @@ fn parse_date(s: &str) -> Option<(f64, &'static str)> {
         }
     }
     // Forms with a month name.
-    let tokens: Vec<&str> =
-        s.split(|c: char| c == ' ' || c == '-' || c == ',' || c == '/').filter(|t| !t.is_empty()).collect();
+    let tokens: Vec<&str> = s
+        .split([' ', '-', ',', '/'])
+        .filter(|t| !t.is_empty())
+        .collect();
     match tokens.as_slice() {
         // 15-Jan-2024, 15 January 2024
         [d, m, y] if all_digits(d) && all_digits(y) => {
@@ -406,7 +451,10 @@ mod tests {
 
     #[test]
     fn things_that_are_not_numbers() {
-        for s in ["", "abc", "1,23", "12,3456", "1e", "e5", "--1", "1.2.3", "inf", "NaN", "0x10", "1 2", "."] {
+        for s in [
+            "", "abc", "1,23", "12,3456", "1e", "e5", "--1", "1.2.3", "inf", "NaN", "0x10", "1 2",
+            ".",
+        ] {
             assert_eq!(num(s), None, "{s:?}");
         }
     }
@@ -423,7 +471,16 @@ mod tests {
         assert_eq!(fmt("2024-02-29").as_deref(), Some("yyyy-mm-dd"));
         assert_eq!(fmt("2/29/2024").as_deref(), Some("m/d/yyyy"));
         // Ambiguous or impossible: left alone.
-        for s in ["1/2", "3-4", "MARCH1", "SEPT2", "OCT4", "2023-02-29", "13/45/2024", "Jan 5"] {
+        for s in [
+            "1/2",
+            "3-4",
+            "MARCH1",
+            "SEPT2",
+            "OCT4",
+            "2023-02-29",
+            "13/45/2024",
+            "Jan 5",
+        ] {
             assert_eq!(num(s), None, "{s:?}");
         }
     }

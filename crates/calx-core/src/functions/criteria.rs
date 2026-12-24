@@ -39,10 +39,22 @@ pub(crate) struct Criteria {
 impl Criteria {
     pub fn new(v: &Value) -> Criteria {
         match v {
-            Value::Number(n) => Criteria { op: Op::Eq, target: Target::Number(*n) },
-            Value::Bool(b) => Criteria { op: Op::Eq, target: Target::Bool(*b) },
-            Value::Error(e) => Criteria { op: Op::Eq, target: Target::Error(*e) },
-            Value::Empty => Criteria { op: Op::Eq, target: Target::Number(0.0) },
+            Value::Number(n) => Criteria {
+                op: Op::Eq,
+                target: Target::Number(*n),
+            },
+            Value::Bool(b) => Criteria {
+                op: Op::Eq,
+                target: Target::Bool(*b),
+            },
+            Value::Error(e) => Criteria {
+                op: Op::Eq,
+                target: Target::Error(*e),
+            },
+            Value::Empty => Criteria {
+                op: Op::Eq,
+                target: Target::Number(0.0),
+            },
             Value::Array(a) => Criteria::new(a.get(0, 0)),
             Value::Text(s) => {
                 let (op, rest) = if let Some(r) = s.strip_prefix(">=") {
@@ -204,7 +216,13 @@ impl CriteriaSet {
         }
         let rows = grids.iter().map(|g| g.data_rows(c)).max().unwrap_or(0);
         let cols = grids.iter().map(|g| g.data_cols(c)).max().unwrap_or(0);
-        Ok(CriteriaSet { grids, crits, rows, cols, full_cells: shape.0 as u64 * shape.1 as u64 })
+        Ok(CriteriaSet {
+            grids,
+            crits,
+            rows,
+            cols,
+            full_cells: shape.0 as u64 * shape.1 as u64,
+        })
     }
 
     /// Calls `f(row, col)` for every position where all criteria hold.
@@ -212,7 +230,12 @@ impl CriteriaSet {
     pub fn for_each_match(&self, c: &EvalCtx, f: &mut dyn FnMut(usize, usize)) {
         for r in 0..self.rows {
             for col in 0..self.cols {
-                if self.grids.iter().zip(&self.crits).all(|(g, k)| k.matches(g.get(c, r, col))) {
+                if self
+                    .grids
+                    .iter()
+                    .zip(&self.crits)
+                    .all(|(g, k)| k.matches(g.get(c, r, col)))
+                {
                     f(r, col);
                 }
             }

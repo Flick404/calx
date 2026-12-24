@@ -364,7 +364,11 @@ fn write_cell(
         let body = text(&export(wb, &f.expr));
         let size = match f.spill_size() {
             Some(size) => Some(size),
-            None if (f.uses_arrays() || needs_array(wb, &f.expr)) && sheet.merge_at(r, c).is_none() => Some((1, 1)),
+            None if (f.uses_arrays() || needs_array(wb, &f.expr))
+                && sheet.merge_at(r, c).is_none() =>
+            {
+                Some((1, 1))
+            }
             None => None,
         };
         match size {

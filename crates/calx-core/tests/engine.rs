@@ -13,7 +13,8 @@ fn build(cells: &[(&str, &str)]) -> Workbook {
 fn set(wb: &mut Workbook, cells: &[(&str, &str)]) {
     for (addr, input) in cells {
         let (row, col) = calx_core::parse_cell(addr).unwrap();
-        wb.set_input(0, row, col, input).unwrap_or_else(|e| panic!("{addr} {input}: {e}"));
+        wb.set_input(0, row, col, input)
+            .unwrap_or_else(|e| panic!("{addr} {input}: {e}"));
     }
     wb.recalc();
 }
@@ -36,7 +37,13 @@ fn err(k: ErrorKind) -> Value {
 
 #[test]
 fn recalculates_what_an_edit_affects() {
-    let mut wb = build(&[("A1", "10"), ("A2", "20"), ("A3", "=A1+A2"), ("B1", "=A3*2"), ("C1", "=1+1")]);
+    let mut wb = build(&[
+        ("A1", "10"),
+        ("A2", "20"),
+        ("A3", "=A1+A2"),
+        ("B1", "=A3*2"),
+        ("C1", "=1+1"),
+    ]);
     assert_eq!(num(&wb, "A3"), 30.0);
     assert_eq!(num(&wb, "B1"), 60.0);
     set(&mut wb, &[("A1", "5")]);
@@ -50,7 +57,12 @@ fn recalculates_what_an_edit_affects() {
 #[test]
 fn order_of_entry_does_not_matter() {
     // Each formula is entered before the cells it reads.
-    let wb = build(&[("A1", "=A2+1"), ("A2", "=A3+1"), ("A3", "=A4+1"), ("A4", "1")]);
+    let wb = build(&[
+        ("A1", "=A2+1"),
+        ("A2", "=A3+1"),
+        ("A3", "=A4+1"),
+        ("A4", "1"),
+    ]);
     assert_eq!(num(&wb, "A1"), 4.0);
 }
 
@@ -72,7 +84,13 @@ fn long_chains_do_not_recurse() {
 
 #[test]
 fn circular_references_are_reported() {
-    let mut wb = build(&[("A1", "=B1+1"), ("B1", "=C1+1"), ("C1", "=A1+1"), ("D1", "=A1*2"), ("E1", "=5")]);
+    let mut wb = build(&[
+        ("A1", "=B1+1"),
+        ("B1", "=C1+1"),
+        ("C1", "=A1+1"),
+        ("D1", "=A1*2"),
+        ("E1", "=5"),
+    ]);
     for cell in ["A1", "B1", "C1"] {
         assert_eq!(get(&wb, cell), err(ErrorKind::Circ), "{cell}");
     }
@@ -213,7 +231,14 @@ fn conditional_aggregates() {
 
 #[test]
 fn array_arithmetic_spills() {
-    let mut wb = build(&[("A1", "1"), ("A2", "2"), ("A3", "3"), ("C1", "=A1:A3*10"), ("E1", "=SUM(C1:C3)"), ("E2", "=C3+1")]);
+    let mut wb = build(&[
+        ("A1", "1"),
+        ("A2", "2"),
+        ("A3", "3"),
+        ("C1", "=A1:A3*10"),
+        ("E1", "=SUM(C1:C3)"),
+        ("E2", "=C3+1"),
+    ]);
     assert_eq!(num(&wb, "C1"), 10.0);
     assert_eq!(num(&wb, "C2"), 20.0);
     assert_eq!(num(&wb, "C3"), 30.0);
@@ -231,7 +256,14 @@ fn array_arithmetic_spills() {
 
 #[test]
 fn a_blocked_spill_reports_and_recovers() {
-    let mut wb = build(&[("A1", "1"), ("A2", "2"), ("A3", "3"), ("C2", "in the way"), ("C1", "=A1:A3*10"), ("D1", "=C3")]);
+    let mut wb = build(&[
+        ("A1", "1"),
+        ("A2", "2"),
+        ("A3", "3"),
+        ("C2", "in the way"),
+        ("C1", "=A1:A3*10"),
+        ("D1", "=C3"),
+    ]);
     assert_eq!(get(&wb, "C1"), err(ErrorKind::Spill));
     assert_eq!(get(&wb, "C2"), Value::text("in the way"));
     assert_eq!(get(&wb, "C3"), Value::Empty);
@@ -250,7 +282,11 @@ fn a_blocked_spill_reports_and_recovers() {
 
 #[test]
 fn a_spill_that_shrinks_cleans_up() {
-    let mut wb = build(&[("A1", "3"), ("C1", "=IF(A1>2,{1;2;3},{9})"), ("D1", "=SUM(C1:C5)")]);
+    let mut wb = build(&[
+        ("A1", "3"),
+        ("C1", "=IF(A1>2,{1;2;3},{9})"),
+        ("D1", "=SUM(C1:C5)"),
+    ]);
     assert_eq!(num(&wb, "D1"), 6.0);
     set(&mut wb, &[("A1", "1")]);
     assert_eq!(num(&wb, "C1"), 9.0);
@@ -312,7 +348,14 @@ fn a_reference_to_a_sheet_added_later_resolves() {
 
 #[test]
 fn inserting_and_deleting_rows_moves_references() {
-    let mut wb = build(&[("A1", "1"), ("A2", "2"), ("A3", "3"), ("B1", "=SUM(A1:A3)"), ("B2", "=A3*10"), ("B3", "=$A$2")]);
+    let mut wb = build(&[
+        ("A1", "1"),
+        ("A2", "2"),
+        ("A3", "3"),
+        ("B1", "=SUM(A1:A3)"),
+        ("B2", "=A3*10"),
+        ("B3", "=$A$2"),
+    ]);
     wb.insert_rows(0, 1, 2).unwrap(); // two new rows above row 2
     wb.recalc();
     assert_eq!(wb.formula_text(0, 0, 1).unwrap(), "=SUM(A1:A5)");
@@ -339,7 +382,14 @@ fn inserting_and_deleting_rows_moves_references() {
 
 #[test]
 fn inserting_and_deleting_columns_moves_references() {
-    let mut wb = build(&[("A1", "1"), ("B1", "2"), ("C1", "3"), ("D1", "=SUM(A1:C1)"), ("D2", "=B1"), ("D3", "=SUM(A:C)")]);
+    let mut wb = build(&[
+        ("A1", "1"),
+        ("B1", "2"),
+        ("C1", "3"),
+        ("D1", "=SUM(A1:C1)"),
+        ("D2", "=B1"),
+        ("D3", "=SUM(A:C)"),
+    ]);
     wb.insert_cols(0, 1, 1).unwrap();
     wb.recalc();
     assert_eq!(wb.formula_text(0, 0, 4).unwrap(), "=SUM(A1:D1)");
@@ -431,7 +481,12 @@ fn parse_errors_explain_themselves() {
 
 #[test]
 fn defined_names() {
-    let mut wb = build(&[("A1", "0.2"), ("B1", "100"), ("B2", "=B1*Rate"), ("B3", "=SUM(Prices)")]);
+    let mut wb = build(&[
+        ("A1", "0.2"),
+        ("B1", "100"),
+        ("B2", "=B1*Rate"),
+        ("B3", "=SUM(Prices)"),
+    ]);
     assert_eq!(get(&wb, "B2"), err(ErrorKind::Name));
     wb.define_name("Rate", "Sheet1!$A$1").unwrap();
     wb.define_name("Prices", "Sheet1!$B$1:$B$2").unwrap();
@@ -456,7 +511,10 @@ fn volatile_functions_recalculate_every_time() {
     wb.recalc();
     let second = wb.value(0, 0, 0).clone();
     assert_ne!(first, second);
-    let (a, b) = (second.as_number().unwrap(), wb.value(0, 0, 1).as_number().unwrap());
+    let (a, b) = (
+        second.as_number().unwrap(),
+        wb.value(0, 0, 1).as_number().unwrap(),
+    );
     assert_eq!(b, a * 2.0);
     assert!((0.0..1.0).contains(&a));
 }
@@ -469,7 +527,10 @@ fn clearing_and_styles() {
     wb.clear(0, (0, 0, 1, 0), true, false);
     wb.recalc();
     assert_eq!(num(&wb, "B1"), 0.0);
-    assert!(wb.style(0, 0, 0).bold, "clearing contents keeps the formatting");
+    assert!(
+        wb.style(0, 0, 0).bold,
+        "clearing contents keeps the formatting"
+    );
     wb.clear(0, (0, 0, 1, 0), false, true);
     assert!(!wb.style(0, 0, 0).bold);
     assert!(wb.undo());

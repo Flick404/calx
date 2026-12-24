@@ -40,7 +40,9 @@ fn sequence(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
         return Err(ErrorKind::Num);
     }
     let (rows, cols) = (rows as usize, cols as usize);
-    let data = (0..rows * cols).map(|i| Value::num(start + step * i as f64)).collect();
+    let data = (0..rows * cols)
+        .map(|i| Value::num(start + step * i as f64))
+        .collect();
     result(Array::new(rows, cols, data))
 }
 
@@ -79,13 +81,18 @@ fn filter(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let by_rows = include.cols() == 1 && include.rows() == arr.rows();
     let by_cols = include.rows() == 1 && include.cols() == arr.cols();
     let rows: Vec<Vec<Value>> = if by_rows {
-        (0..arr.rows()).filter(|r| keep[*r]).map(|r| arr.row(r).to_vec()).collect()
+        (0..arr.rows())
+            .filter(|r| keep[*r])
+            .map(|r| arr.row(r).to_vec())
+            .collect()
     } else if by_cols {
         let picked: Vec<usize> = (0..arr.cols()).filter(|k| keep[*k]).collect();
         if picked.is_empty() {
             Vec::new()
         } else {
-            (0..arr.rows()).map(|r| picked.iter().map(|k| arr.get(r, *k).clone()).collect()).collect()
+            (0..arr.rows())
+                .map(|r| picked.iter().map(|k| arr.get(r, *k).clone()).collect())
+                .collect()
         }
     } else {
         return Err(ErrorKind::Value);
@@ -125,7 +132,11 @@ fn sort(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
         return Err(ErrorKind::Value);
     }
     let descending = order < 0.0;
-    let work = if by_col { arr.transpose() } else { (*arr).clone() };
+    let work = if by_col {
+        arr.transpose()
+    } else {
+        (*arr).clone()
+    };
     if index < 1.0 || index as usize > work.cols() {
         return Err(ErrorKind::Value);
     }
@@ -149,8 +160,12 @@ fn sortby(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
         keys.push((key, order < 0.0));
         i += 2;
     }
-    let by_rows = keys.iter().all(|(k, _)| k.cols() == 1 && k.rows() == arr.rows());
-    let by_cols = keys.iter().all(|(k, _)| k.rows() == 1 && k.cols() == arr.cols());
+    let by_rows = keys
+        .iter()
+        .all(|(k, _)| k.cols() == 1 && k.rows() == arr.rows());
+    let by_cols = keys
+        .iter()
+        .all(|(k, _)| k.rows() == 1 && k.cols() == arr.cols());
     if !by_rows && !by_cols {
         return Err(ErrorKind::Value);
     }
@@ -168,7 +183,9 @@ fn sortby(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let rows: Vec<Vec<Value>> = if by_rows {
         order.iter().map(|&r| arr.row(r).to_vec()).collect()
     } else {
-        (0..arr.rows()).map(|r| order.iter().map(|&k| arr.get(r, k).clone()).collect()).collect()
+        (0..arr.rows())
+            .map(|r| order.iter().map(|&k| arr.get(r, k).clone()).collect())
+            .collect()
     };
     from_rows(rows)
 }
@@ -180,7 +197,10 @@ fn same_row(x: &[Value], y: &[Value]) -> bool {
             (Value::Error(_), _) | (_, Value::Error(_)) => false,
             (Value::Empty, Value::Empty) => true,
             (Value::Empty, _) | (_, Value::Empty) => false,
-            _ => std::mem::discriminant(p) == std::mem::discriminant(q) && compare(p, q) == Ordering::Equal,
+            _ => {
+                std::mem::discriminant(p) == std::mem::discriminant(q)
+                    && compare(p, q) == Ordering::Equal
+            }
         })
 }
 
@@ -188,7 +208,11 @@ fn unique(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let arr = c.array(&a[0]);
     let by_col = c.truth_or(a, 1, false)?;
     let once = c.truth_or(a, 2, false)?;
-    let work = if by_col { arr.transpose() } else { (*arr).clone() };
+    let work = if by_col {
+        arr.transpose()
+    } else {
+        (*arr).clone()
+    };
     let mut seen: Vec<(Vec<Value>, usize)> = Vec::new();
     for r in 0..work.rows() {
         let row = work.row(r);
@@ -197,7 +221,11 @@ fn unique(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
             None => seen.push((row.to_vec(), 1)),
         }
     }
-    let rows: Vec<Vec<Value>> = seen.into_iter().filter(|(_, n)| !once || *n == 1).map(|(r, _)| r).collect();
+    let rows: Vec<Vec<Value>> = seen
+        .into_iter()
+        .filter(|(_, n)| !once || *n == 1)
+        .map(|(r, _)| r)
+        .collect();
     if rows.is_empty() {
         return Err(ErrorKind::Calc);
     }
@@ -270,7 +298,11 @@ fn positions(c: &EvalCtx, a: &[Operand], len: usize) -> Result<Vec<usize>, Error
     for op in a {
         for v in c.array(op).values() {
             let n = crate::eval::to_number(v)?.trunc();
-            let i = if n > 0.0 { n as i64 - 1 } else { len as i64 + n as i64 };
+            let i = if n > 0.0 {
+                n as i64 - 1
+            } else {
+                len as i64 + n as i64
+            };
             if n == 0.0 || i < 0 || i as usize >= len {
                 return Err(ErrorKind::Value);
             }
@@ -283,7 +315,11 @@ fn positions(c: &EvalCtx, a: &[Operand], len: usize) -> Result<Vec<usize>, Error
 fn choosecols(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let arr = c.array(&a[0]);
     let picked = positions(c, &a[1..], arr.cols())?;
-    from_rows((0..arr.rows()).map(|r| picked.iter().map(|k| arr.get(r, *k).clone()).collect()).collect())
+    from_rows(
+        (0..arr.rows())
+            .map(|r| picked.iter().map(|k| arr.get(r, *k).clone()).collect())
+            .collect(),
+    )
 }
 
 fn chooserows(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -307,7 +343,11 @@ fn hstack(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     for arr in &arrays {
         for (r, row) in rows.iter_mut().enumerate() {
             for k in 0..arr.cols() {
-                row.push(if r < arr.rows() { arr.get(r, k).clone() } else { Value::Error(ErrorKind::NA) });
+                row.push(if r < arr.rows() {
+                    arr.get(r, k).clone()
+                } else {
+                    Value::Error(ErrorKind::NA)
+                });
             }
         }
     }
@@ -323,7 +363,11 @@ fn flattened(c: &EvalCtx, a: &[Operand]) -> Result<Vec<Value>, ErrorKind> {
     if !(0..=3).contains(&ignore) {
         return Err(ErrorKind::Value);
     }
-    let source = if by_col { arr.transpose() } else { (*arr).clone() };
+    let source = if by_col {
+        arr.transpose()
+    } else {
+        (*arr).clone()
+    };
     Ok(source
         .into_values()
         .into_iter()
@@ -402,26 +446,211 @@ fn frequency(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
         let slot = bins.iter().position(|b| x <= *b).unwrap_or(bins.len());
         counts[slot] += 1;
     }
-    result(Array::column(counts.into_iter().map(|n| Value::Number(n as f64)).collect()))
+    result(Array::column(
+        counts
+            .into_iter()
+            .map(|n| Value::Number(n as f64))
+            .collect(),
+    ))
 }
 
 pub(crate) static FUNCS: &[FuncSpec] = &[
-    func!("SEQUENCE", 1, 4, ALL, XLFN, Array, sequence, "SEQUENCE(rows, [columns], [start], [step])", "Makes a grid of numbers that count up from a starting value."),
-    func!("RANDARRAY", 0, 5, ALL, XLFN | VOLATILE, Array, randarray, "RANDARRAY([rows], [columns], [min], [max], [whole_number])", "Makes a grid of random numbers."),
-    func!("FILTER", 2, 3, ALL, XLFN | XLWS, Array, filter, "FILTER(array, include, [if_empty])", "Keeps the rows (or columns) of a range that meet a condition."),
-    func!("SORT", 1, 4, ALL, XLFN | XLWS, Array, sort, "SORT(array, [sort_index], [sort_order], [by_column])", "Sorts the rows of a range by one of its columns."),
-    func!("SORTBY", 2, VAR, ALL, XLFN, Array, sortby, "SORTBY(array, by_array1, [order1], [by_array2, order2], ...)", "Sorts a range by the values of other ranges."),
-    func!("UNIQUE", 1, 3, ALL, XLFN, Array, unique, "UNIQUE(array, [by_column], [exactly_once])", "Lists the distinct rows of a range."),
-    func!("TAKE", 2, 3, ALL, XLFN, Array, take, "TAKE(array, rows, [columns])", "Keeps rows or columns from the start or the end of an array."),
-    func!("DROP", 2, 3, ALL, XLFN, Array, drop_fn, "DROP(array, rows, [columns])", "Removes rows or columns from the start or the end of an array."),
-    func!("CHOOSECOLS", 2, VAR, ALL, XLFN, Array, choosecols, "CHOOSECOLS(array, column1, [column2], ...)", "Picks columns of an array by position."),
-    func!("CHOOSEROWS", 2, VAR, ALL, XLFN, Array, chooserows, "CHOOSEROWS(array, row1, [row2], ...)", "Picks rows of an array by position."),
-    func!("VSTACK", 1, VAR, ALL, XLFN, Array, vstack, "VSTACK(array1, [array2], ...)", "Stacks arrays on top of one another."),
-    func!("HSTACK", 1, VAR, ALL, XLFN, Array, hstack, "HSTACK(array1, [array2], ...)", "Puts arrays side by side."),
-    func!("TOCOL", 1, 3, ALL, XLFN, Array, tocol, "TOCOL(array, [ignore], [scan_by_column])", "Lays an array out as a single column."),
-    func!("TOROW", 1, 3, ALL, XLFN, Array, torow, "TOROW(array, [ignore], [scan_by_column])", "Lays an array out as a single row."),
-    func!("WRAPROWS", 2, 3, ALL, XLFN, Array, wraprows, "WRAPROWS(vector, wrap_count, [pad_with])", "Wraps a row or column of values into rows of a given length."),
-    func!("WRAPCOLS", 2, 3, ALL, XLFN, Array, wrapcols, "WRAPCOLS(vector, wrap_count, [pad_with])", "Wraps a row or column of values into columns of a given length."),
-    func!("EXPAND", 2, 4, ALL, XLFN, Array, expand, "EXPAND(array, rows, [columns], [pad_with])", "Pads an array out to a larger size."),
-    func!("FREQUENCY", 2, 2, ALL, 0, Statistical, frequency, "FREQUENCY(data, bins)", "Counts how many values fall into each of a set of bins."),
+    func!(
+        "SEQUENCE",
+        1,
+        4,
+        ALL,
+        XLFN,
+        Array,
+        sequence,
+        "SEQUENCE(rows, [columns], [start], [step])",
+        "Makes a grid of numbers that count up from a starting value."
+    ),
+    func!(
+        "RANDARRAY",
+        0,
+        5,
+        ALL,
+        XLFN | VOLATILE,
+        Array,
+        randarray,
+        "RANDARRAY([rows], [columns], [min], [max], [whole_number])",
+        "Makes a grid of random numbers."
+    ),
+    func!(
+        "FILTER",
+        2,
+        3,
+        ALL,
+        XLFN | XLWS,
+        Array,
+        filter,
+        "FILTER(array, include, [if_empty])",
+        "Keeps the rows (or columns) of a range that meet a condition."
+    ),
+    func!(
+        "SORT",
+        1,
+        4,
+        ALL,
+        XLFN | XLWS,
+        Array,
+        sort,
+        "SORT(array, [sort_index], [sort_order], [by_column])",
+        "Sorts the rows of a range by one of its columns."
+    ),
+    func!(
+        "SORTBY",
+        2,
+        VAR,
+        ALL,
+        XLFN,
+        Array,
+        sortby,
+        "SORTBY(array, by_array1, [order1], [by_array2, order2], ...)",
+        "Sorts a range by the values of other ranges."
+    ),
+    func!(
+        "UNIQUE",
+        1,
+        3,
+        ALL,
+        XLFN,
+        Array,
+        unique,
+        "UNIQUE(array, [by_column], [exactly_once])",
+        "Lists the distinct rows of a range."
+    ),
+    func!(
+        "TAKE",
+        2,
+        3,
+        ALL,
+        XLFN,
+        Array,
+        take,
+        "TAKE(array, rows, [columns])",
+        "Keeps rows or columns from the start or the end of an array."
+    ),
+    func!(
+        "DROP",
+        2,
+        3,
+        ALL,
+        XLFN,
+        Array,
+        drop_fn,
+        "DROP(array, rows, [columns])",
+        "Removes rows or columns from the start or the end of an array."
+    ),
+    func!(
+        "CHOOSECOLS",
+        2,
+        VAR,
+        ALL,
+        XLFN,
+        Array,
+        choosecols,
+        "CHOOSECOLS(array, column1, [column2], ...)",
+        "Picks columns of an array by position."
+    ),
+    func!(
+        "CHOOSEROWS",
+        2,
+        VAR,
+        ALL,
+        XLFN,
+        Array,
+        chooserows,
+        "CHOOSEROWS(array, row1, [row2], ...)",
+        "Picks rows of an array by position."
+    ),
+    func!(
+        "VSTACK",
+        1,
+        VAR,
+        ALL,
+        XLFN,
+        Array,
+        vstack,
+        "VSTACK(array1, [array2], ...)",
+        "Stacks arrays on top of one another."
+    ),
+    func!(
+        "HSTACK",
+        1,
+        VAR,
+        ALL,
+        XLFN,
+        Array,
+        hstack,
+        "HSTACK(array1, [array2], ...)",
+        "Puts arrays side by side."
+    ),
+    func!(
+        "TOCOL",
+        1,
+        3,
+        ALL,
+        XLFN,
+        Array,
+        tocol,
+        "TOCOL(array, [ignore], [scan_by_column])",
+        "Lays an array out as a single column."
+    ),
+    func!(
+        "TOROW",
+        1,
+        3,
+        ALL,
+        XLFN,
+        Array,
+        torow,
+        "TOROW(array, [ignore], [scan_by_column])",
+        "Lays an array out as a single row."
+    ),
+    func!(
+        "WRAPROWS",
+        2,
+        3,
+        ALL,
+        XLFN,
+        Array,
+        wraprows,
+        "WRAPROWS(vector, wrap_count, [pad_with])",
+        "Wraps a row or column of values into rows of a given length."
+    ),
+    func!(
+        "WRAPCOLS",
+        2,
+        3,
+        ALL,
+        XLFN,
+        Array,
+        wrapcols,
+        "WRAPCOLS(vector, wrap_count, [pad_with])",
+        "Wraps a row or column of values into columns of a given length."
+    ),
+    func!(
+        "EXPAND",
+        2,
+        4,
+        ALL,
+        XLFN,
+        Array,
+        expand,
+        "EXPAND(array, rows, [columns], [pad_with])",
+        "Pads an array out to a larger size."
+    ),
+    func!(
+        "FREQUENCY",
+        2,
+        2,
+        ALL,
+        0,
+        Statistical,
+        frequency,
+        "FREQUENCY(data, bins)",
+        "Counts how many values fall into each of a set of bins."
+    ),
 ];

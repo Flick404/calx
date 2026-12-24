@@ -75,7 +75,9 @@ fn if_(c: &mut EvalCtx, a: &[Expr]) -> FnResult {
                     data.push(v);
                 }
             }
-            Ok(Operand::Val(Value::Array(Arc::new(Array::new(rows, cols, data)))))
+            Ok(Operand::Val(Value::Array(Arc::new(Array::new(
+                rows, cols, data,
+            )))))
         }
         v => {
             if to_bool(&v)? {
@@ -138,7 +140,9 @@ fn if_error_like(c: &mut EvalCtx, a: &[Expr], is_hit: fn(&Value) -> bool) -> FnR
                     data.push(if is_hit(&x) { pick(&fallback, r, k) } else { x });
                 }
             }
-            Ok(Operand::Val(Value::Array(Arc::new(Array::new(rows, cols, data)))))
+            Ok(Operand::Val(Value::Array(Arc::new(Array::new(
+                rows, cols, data,
+            )))))
         }
         v => {
             if is_hit(&v) {
@@ -208,10 +212,7 @@ fn let_(c: &mut EvalCtx, a: &[Expr]) -> FnResult {
                 }
             };
             // Bind the value itself, not the expression, so it is worked out once.
-            let value = match c.eval(&pair[1]) {
-                Operand::Ref(area) => Operand::Ref(area),
-                other => other,
-            };
+            let value = c.eval(&pair[1]);
             c.push_local(name, value);
         } else {
             let _ = i;
@@ -299,17 +300,140 @@ fn false_(_: &mut EvalCtx, _: &[Operand]) -> FnResult {
 }
 
 pub(crate) static FUNCS: &[FuncSpec] = &[
-    lazy_func!("IF", 2, 3, 0, Logical, if_, "IF(condition, value_if_true, [value_if_false])", "Returns one value when a condition holds and another when it does not."),
-    lazy_func!("IFS", 2, VAR, XLFN, Logical, ifs, "IFS(condition1, value1, [condition2, value2], ...)", "Returns the value paired with the first condition that holds."),
-    lazy_func!("IFERROR", 2, 2, 0, Logical, iferror, "IFERROR(value, value_if_error)", "Returns a fallback when a formula produces an error."),
-    lazy_func!("IFNA", 2, 2, XLFN, Logical, ifna, "IFNA(value, value_if_na)", "Returns a fallback when a formula produces #N/A."),
-    lazy_func!("SWITCH", 3, VAR, XLFN, Logical, switch, "SWITCH(expression, case1, result1, [case2, result2], ..., [default])", "Compares an expression with a list of cases and returns the matching result."),
-    lazy_func!("CHOOSE", 2, VAR, 0, Lookup, choose, "CHOOSE(index, value1, [value2], ...)", "Picks one of its arguments by position."),
-    lazy_func!("LET", 3, VAR, XLFN, Logical, let_, "LET(name1, value1, [name2, value2], ..., calculation)", "Names intermediate results so a calculation can reuse them."),
-    func!("AND", 1, VAR, ALL, 0, Logical, and, "AND(logical1, [logical2], ...)", "Is TRUE when every argument is true."),
-    func!("OR", 1, VAR, ALL, 0, Logical, or, "OR(logical1, [logical2], ...)", "Is TRUE when at least one argument is true."),
-    func!("XOR", 1, VAR, ALL, XLFN, Logical, xor, "XOR(logical1, [logical2], ...)", "Is TRUE when an odd number of arguments are true."),
-    func!("NOT", 1, 1, NONE, 0, Logical, not, "NOT(logical)", "Turns TRUE into FALSE and FALSE into TRUE."),
-    func!("TRUE", 0, 0, NONE, 0, Logical, true_, "TRUE()", "The logical value TRUE."),
-    func!("FALSE", 0, 0, NONE, 0, Logical, false_, "FALSE()", "The logical value FALSE."),
+    lazy_func!(
+        "IF",
+        2,
+        3,
+        0,
+        Logical,
+        if_,
+        "IF(condition, value_if_true, [value_if_false])",
+        "Returns one value when a condition holds and another when it does not."
+    ),
+    lazy_func!(
+        "IFS",
+        2,
+        VAR,
+        XLFN,
+        Logical,
+        ifs,
+        "IFS(condition1, value1, [condition2, value2], ...)",
+        "Returns the value paired with the first condition that holds."
+    ),
+    lazy_func!(
+        "IFERROR",
+        2,
+        2,
+        0,
+        Logical,
+        iferror,
+        "IFERROR(value, value_if_error)",
+        "Returns a fallback when a formula produces an error."
+    ),
+    lazy_func!(
+        "IFNA",
+        2,
+        2,
+        XLFN,
+        Logical,
+        ifna,
+        "IFNA(value, value_if_na)",
+        "Returns a fallback when a formula produces #N/A."
+    ),
+    lazy_func!(
+        "SWITCH",
+        3,
+        VAR,
+        XLFN,
+        Logical,
+        switch,
+        "SWITCH(expression, case1, result1, [case2, result2], ..., [default])",
+        "Compares an expression with a list of cases and returns the matching result."
+    ),
+    lazy_func!(
+        "CHOOSE",
+        2,
+        VAR,
+        0,
+        Lookup,
+        choose,
+        "CHOOSE(index, value1, [value2], ...)",
+        "Picks one of its arguments by position."
+    ),
+    lazy_func!(
+        "LET",
+        3,
+        VAR,
+        XLFN,
+        Logical,
+        let_,
+        "LET(name1, value1, [name2, value2], ..., calculation)",
+        "Names intermediate results so a calculation can reuse them."
+    ),
+    func!(
+        "AND",
+        1,
+        VAR,
+        ALL,
+        0,
+        Logical,
+        and,
+        "AND(logical1, [logical2], ...)",
+        "Is TRUE when every argument is true."
+    ),
+    func!(
+        "OR",
+        1,
+        VAR,
+        ALL,
+        0,
+        Logical,
+        or,
+        "OR(logical1, [logical2], ...)",
+        "Is TRUE when at least one argument is true."
+    ),
+    func!(
+        "XOR",
+        1,
+        VAR,
+        ALL,
+        XLFN,
+        Logical,
+        xor,
+        "XOR(logical1, [logical2], ...)",
+        "Is TRUE when an odd number of arguments are true."
+    ),
+    func!(
+        "NOT",
+        1,
+        1,
+        NONE,
+        0,
+        Logical,
+        not,
+        "NOT(logical)",
+        "Turns TRUE into FALSE and FALSE into TRUE."
+    ),
+    func!(
+        "TRUE",
+        0,
+        0,
+        NONE,
+        0,
+        Logical,
+        true_,
+        "TRUE()",
+        "The logical value TRUE."
+    ),
+    func!(
+        "FALSE",
+        0,
+        0,
+        NONE,
+        0,
+        Logical,
+        false_,
+        "FALSE()",
+        "The logical value FALSE."
+    ),
 ];

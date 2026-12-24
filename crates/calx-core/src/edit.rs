@@ -111,7 +111,10 @@ fn numbered_text(s: &str) -> Option<(&str, f64, usize)> {
 
 fn detect_series(line: &[ClipCell], date_like: bool) -> Series {
     let n = line.len();
-    if line.iter().any(|c| matches!(c.content, Content::Formula(_))) {
+    if line
+        .iter()
+        .any(|c| matches!(c.content, Content::Formula(_)))
+    {
         return Series::Repeat;
     }
     // Numbers: two or more continue their trend; a lone date counts up by days.
@@ -124,7 +127,11 @@ fn detect_series(line: &[ClipCell], date_like: bool) -> Series {
         .collect();
     if let Some(ys) = numbers {
         if n == 1 {
-            return if date_like { Series::Linear(ys[0], 1.0) } else { Series::Repeat };
+            return if date_like {
+                Series::Linear(ys[0], 1.0)
+            } else {
+                Series::Repeat
+            };
         }
         let mean_x = (n as f64 - 1.0) / 2.0;
         let mean_y = ys.iter().sum::<f64>() / n as f64;
@@ -150,12 +157,20 @@ fn detect_series(line: &[ClipCell], date_like: bool) -> Series {
     let named: Option<Vec<_>> = texts.iter().map(|s| named_item(s)).collect();
     if let Some(items) = named {
         let (list, first, case, short) = items[0];
-        let same_list = items.iter().all(|(l, _, _, s)| std::ptr::eq(*l, list) && *s == short);
+        let same_list = items
+            .iter()
+            .all(|(l, _, _, s)| std::ptr::eq(*l, list) && *s == short);
         if same_list {
             let len = list.len() as i64;
-            let step = if n == 1 { 1 } else { (items[1].1 as i64 - first as i64).rem_euclid(len) };
-            let consistent =
-                items.iter().enumerate().all(|(i, it)| it.1 as i64 == (first as i64 + step * i as i64).rem_euclid(len));
+            let step = if n == 1 {
+                1
+            } else {
+                (items[1].1 as i64 - first as i64).rem_euclid(len)
+            };
+            let consistent = items
+                .iter()
+                .enumerate()
+                .all(|(i, it)| it.1 as i64 == (first as i64 + step * i as i64).rem_euclid(len));
             if consistent && step != 0 {
                 return Series::Named(list, first, step, case, short || texts[0].len() == 3);
             }
@@ -167,10 +182,18 @@ fn detect_series(line: &[ClipCell], date_like: bool) -> Series {
         let (prefix, first, width) = parts[0];
         if parts.iter().all(|p| p.0 == prefix) {
             let step = if n == 1 { 1.0 } else { parts[1].1 - first };
-            let consistent = parts.iter().enumerate().all(|(i, p)| p.1 == first + step * i as f64);
+            let consistent = parts
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p.1 == first + step * i as f64);
             if consistent {
                 let padded = texts[0][prefix.len()..].starts_with('0') && width > 1;
-                return Series::Numbered(prefix.to_string(), first, step, if padded { width } else { 0 });
+                return Series::Numbered(
+                    prefix.to_string(),
+                    first,
+                    step,
+                    if padded { width } else { 0 },
+                );
             }
         }
     }
@@ -183,7 +206,12 @@ impl Workbook {
     fn occupied(&self, sheet: usize, area: Block) -> Block {
         let (rows, cols) = self.sheet(sheet).extent();
         let (r1, c1, r2, c2) = area;
-        (r1, c1, r2.min(rows.max(r1 + 1) - 1), c2.min(cols.max(c1 + 1) - 1))
+        (
+            r1,
+            c1,
+            r2.min(rows.max(r1 + 1) - 1),
+            c2.min(cols.max(c1 + 1) - 1),
+        )
     }
 
     /// Copies a block of cells.
@@ -193,10 +221,21 @@ impl Workbook {
         for r in r1..=r2 {
             for c in c1..=c2 {
                 let snap = self.snap(sheet, r, c);
-                cells.push(ClipCell { content: snap.content, style: snap.style, value: self.value(sheet, r, c).clone() });
+                cells.push(ClipCell {
+                    content: snap.content,
+                    style: snap.style,
+                    value: self.value(sheet, r, c).clone(),
+                });
             }
         }
-        Clip { rows: r2 - r1 + 1, cols: c2 - c1 + 1, cells, sheet: self.sheet(sheet).id(), row: r1, col: c1 }
+        Clip {
+            rows: r2 - r1 + 1,
+            cols: c2 - c1 + 1,
+            cells,
+            sheet: self.sheet(sheet).id(),
+            row: r1,
+            col: c1,
+        }
     }
 
     /// Pastes a copied block with its top-left corner at the top-left of
@@ -204,14 +243,29 @@ impl Workbook {
     /// repeated to fill it. With `shift`, relative references in formulas
     /// move with the cells (a copy); without it they stay as they are (a cut).
     /// Returns the block that was written.
-    pub fn paste(&mut self, sheet: usize, target: Block, clip: &Clip, what: Paste, shift: bool) -> Block {
+    pub fn paste(
+        &mut self,
+        sheet: usize,
+        target: Block,
+        clip: &Clip,
+        what: Paste,
+        shift: bool,
+    ) -> Block {
         let (tr1, tc1, tr2, tc2) = target;
         if clip.rows == 0 || clip.cols == 0 {
             return target;
         }
         let (th, tw) = (tr2 - tr1 + 1, tc2 - tc1 + 1);
-        let mut reps_r = if th % clip.rows == 0 { th / clip.rows } else { 1 };
-        let mut reps_c = if tw % clip.cols == 0 { tw / clip.cols } else { 1 };
+        let mut reps_r = if th % clip.rows == 0 {
+            th / clip.rows
+        } else {
+            1
+        };
+        let mut reps_c = if tw % clip.cols == 0 {
+            tw / clip.cols
+        } else {
+            1
+        };
         if (clip.rows as u64 * reps_r as u64) * (clip.cols as u64 * reps_c as u64) > 4_000_000 {
             reps_r = 1;
             reps_c = 1;
@@ -247,7 +301,12 @@ impl Workbook {
             }
         }
         self.end_group();
-        (tr1, tc1, (tr1 + rows - 1).min(MAX_ROWS - 1), (tc1 + cols - 1).min(MAX_COLS - 1))
+        (
+            tr1,
+            tc1,
+            (tr1 + rows - 1).min(MAX_ROWS - 1),
+            (tc1 + cols - 1).min(MAX_COLS - 1),
+        )
     }
 
     /// The block as tab-separated text, the way other programs expect it
@@ -340,14 +399,22 @@ impl Workbook {
         let (dr1, dc1, dr2, dc2) = dst;
         let vertical = dr1 != sr1 || dr2 != sr2;
         self.begin_group();
-        let lines: Vec<u32> = if vertical { (sc1..=sc2).collect() } else { (sr1..=sr2).collect() };
+        let lines: Vec<u32> = if vertical {
+            (sc1..=sc2).collect()
+        } else {
+            (sr1..=sr2).collect()
+        };
         for line_at in lines {
             let (first, last) = if vertical { (sr1, sr2) } else { (sc1, sc2) };
             let line: Vec<ClipCell> = (first..=last)
                 .map(|p| {
                     let (r, c) = if vertical { (p, line_at) } else { (line_at, p) };
                     let snap = self.snap(sheet, r, c);
-                    ClipCell { content: snap.content, style: snap.style, value: self.value(sheet, r, c).clone() }
+                    ClipCell {
+                        content: snap.content,
+                        style: snap.style,
+                        value: self.value(sheet, r, c).clone(),
+                    }
                 })
                 .collect();
             let n = line.len() as i64;
@@ -364,12 +431,22 @@ impl Workbook {
                 let content = match (&source.content, &series) {
                     (Content::Formula(e), _) => {
                         let delta = k - si as i64;
-                        Content::Formula(if vertical { e.shifted(delta, 0) } else { e.shifted(0, delta) })
+                        Content::Formula(if vertical {
+                            e.shifted(delta, 0)
+                        } else {
+                            e.shifted(0, delta)
+                        })
                     }
-                    (_, Series::Linear(a, b)) => Content::Value(Value::Number(snap15(a + b * k as f64))),
+                    (_, Series::Linear(a, b)) => {
+                        Content::Value(Value::Number(snap15(a + b * k as f64)))
+                    }
                     (_, Series::Numbered(prefix, start, step, width)) => {
                         let v = (start + step * k as f64).max(0.0);
-                        Content::Value(Value::from(format!("{prefix}{:0width$}", v as u64, width = *width)))
+                        Content::Value(Value::from(format!(
+                            "{prefix}{:0width$}",
+                            v as u64,
+                            width = *width
+                        )))
                     }
                     (_, Series::Named(list, start, step, case, short)) => {
                         let len = list.len() as i64;
@@ -398,7 +475,11 @@ impl Workbook {
                 let cells = (c1..=c2)
                     .map(|c| {
                         let snap = self.snap(sheet, r, c);
-                        ClipCell { content: snap.content, style: snap.style, value: self.value(sheet, r, c).clone() }
+                        ClipCell {
+                            content: snap.content,
+                            style: snap.style,
+                            value: self.value(sheet, r, c).clone(),
+                        }
                     })
                     .collect();
                 (r, self.value(sheet, r, key_col).clone(), cells)

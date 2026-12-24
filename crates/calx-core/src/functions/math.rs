@@ -6,7 +6,10 @@ use std::sync::Arc;
 use super::criteria::CriteriaSet;
 use super::grid::Grid;
 use super::stat::{mean, variance};
-use super::{arg, func, num, text, Agg, EvalCtx, FnResult, FuncSpec, Operand, ALL, NONE, VAR, VOLATILE, XLFN};
+use super::{
+    arg, func, num, text, Agg, EvalCtx, FnResult, FuncSpec, Operand, ALL, ARRAY_NATIVE, NONE, VAR,
+    VOLATILE, XLFN,
+};
 use crate::ast::Expr;
 use crate::numfmt::round_half_away;
 use crate::value::{Array, ErrorKind, Value};
@@ -182,7 +185,11 @@ fn floor(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let x = c.num(&a[0])?;
     let s = c.num_or(a, 1, 1.0)?;
     if s == 0.0 {
-        return if x == 0.0 { num(0.0) } else { Err(ErrorKind::Div0) };
+        return if x == 0.0 {
+            num(0.0)
+        } else {
+            Err(ErrorKind::Div0)
+        };
     }
     if x > 0.0 && s < 0.0 {
         return Err(ErrorKind::Num);
@@ -198,7 +205,11 @@ fn ceiling_math(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
         return num(0.0);
     }
     let q = snap15(x / s);
-    let r = if x < 0.0 && mode != 0.0 { q.floor() } else { q.ceil() };
+    let r = if x < 0.0 && mode != 0.0 {
+        q.floor()
+    } else {
+        q.ceil()
+    };
     num(snap15(r * s))
 }
 
@@ -210,7 +221,11 @@ fn floor_math(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
         return num(0.0);
     }
     let q = snap15(x / s);
-    let r = if x < 0.0 && mode != 0.0 { q.ceil() } else { q.floor() };
+    let r = if x < 0.0 && mode != 0.0 {
+        q.ceil()
+    } else {
+        q.floor()
+    };
     num(snap15(r * s))
 }
 
@@ -477,15 +492,24 @@ pub(crate) fn number_pairs(
 }
 
 fn sumx2my2(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    num(number_pairs(c, &a[0], &a[1])?.iter().map(|(x, y)| x * x - y * y).sum())
+    num(number_pairs(c, &a[0], &a[1])?
+        .iter()
+        .map(|(x, y)| x * x - y * y)
+        .sum())
 }
 
 fn sumx2py2(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    num(number_pairs(c, &a[0], &a[1])?.iter().map(|(x, y)| x * x + y * y).sum())
+    num(number_pairs(c, &a[0], &a[1])?
+        .iter()
+        .map(|(x, y)| x * x + y * y)
+        .sum())
 }
 
 fn sumxmy2(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    num(number_pairs(c, &a[0], &a[1])?.iter().map(|(x, y)| (x - y) * (x - y)).sum())
+    num(number_pairs(c, &a[0], &a[1])?
+        .iter()
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum())
 }
 
 fn sumif(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -522,7 +546,11 @@ fn sumifs(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 
 fn subtotal(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let code = c.num(&a[0])?.trunc() as i64;
-    let code = if (101..=111).contains(&code) { code - 100 } else { code };
+    let code = if (101..=111).contains(&code) {
+        code - 100
+    } else {
+        code
+    };
     if !(1..=11).contains(&code) {
         return Err(ErrorKind::Value);
     }
@@ -538,7 +566,9 @@ fn subtotal(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
                     let nested = sheet
                         .and_then(|s| s.cell(area.r1 + r, area.c1 + col))
                         .and_then(|cell| cell.formula.as_ref())
-                        .is_some_and(|f| matches!(&f.expr, Expr::Func(spec, _) if spec.name == "SUBTOTAL"));
+                        .is_some_and(
+                            |f| matches!(&f.expr, Expr::Func(spec, _) if spec.name == "SUBTOTAL"),
+                        );
                     if nested {
                         return;
                     }
@@ -570,9 +600,31 @@ fn subtotal(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     match code {
         1 => num(mean(&numbers)?),
         2 => num(numbers.len() as f64),
-        4 => num(numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max).max(if numbers.is_empty() { 0.0 } else { f64::NEG_INFINITY })),
-        5 => num(numbers.iter().copied().fold(f64::INFINITY, f64::min).min(if numbers.is_empty() { 0.0 } else { f64::INFINITY })),
-        6 => num(if numbers.is_empty() { 0.0 } else { numbers.iter().product() }),
+        4 => num(numbers
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max)
+            .max(if numbers.is_empty() {
+                0.0
+            } else {
+                f64::NEG_INFINITY
+            })),
+        5 => {
+            num(numbers
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min)
+                .min(if numbers.is_empty() {
+                    0.0
+                } else {
+                    f64::INFINITY
+                }))
+        }
+        6 => num(if numbers.is_empty() {
+            0.0
+        } else {
+            numbers.iter().product()
+        }),
         7 => num(variance(&numbers, true)?.sqrt()),
         8 => num(variance(&numbers, false)?.sqrt()),
         9 => num(numbers.iter().sum()),
@@ -647,14 +699,21 @@ fn base(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let n = c.num(&a[0])?.trunc();
     let radix = c.num(&a[1])?.trunc();
     let min_len = c.num_or(a, 2, 0.0)?.trunc();
-    if !(0.0..9_007_199_254_740_992.0).contains(&n) || !(2.0..=36.0).contains(&radix) || !(0.0..=255.0).contains(&min_len) {
+    if !(0.0..9_007_199_254_740_992.0).contains(&n)
+        || !(2.0..=36.0).contains(&radix)
+        || !(0.0..=255.0).contains(&min_len)
+    {
         return Err(ErrorKind::Num);
     }
     let (mut n, radix) = (n as u64, radix as u64);
     let mut digits = Vec::new();
     loop {
         let d = (n % radix) as u32;
-        digits.push(std::char::from_digit(d, 36).unwrap_or('0').to_ascii_uppercase());
+        digits.push(
+            std::char::from_digit(d, 36)
+                .unwrap_or('0')
+                .to_ascii_uppercase(),
+        );
         n /= radix;
         if n == 0 {
             break;
@@ -696,7 +755,9 @@ fn matrix(c: &EvalCtx, op: &Operand) -> Result<(usize, usize, Vec<f64>), ErrorKi
 
 fn matrix_result(rows: usize, cols: usize, data: Vec<f64>) -> FnResult {
     let values = data.into_iter().map(Value::num).collect();
-    Ok(Operand::Val(Value::Array(Arc::new(Array::new(rows, cols, values)))))
+    Ok(Operand::Val(Value::Array(Arc::new(Array::new(
+        rows, cols, values,
+    )))))
 }
 
 fn mmult(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -799,84 +860,874 @@ fn munit(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 }
 
 pub(crate) static FUNCS: &[FuncSpec] = &[
-    func!("SUM", 1, VAR, ALL, 0, Math, sum, "SUM(number1, [number2], ...)", "Adds numbers together."),
-    func!("PRODUCT", 1, VAR, ALL, 0, Math, product, "PRODUCT(number1, [number2], ...)", "Multiplies numbers together."),
-    func!("SUMSQ", 1, VAR, ALL, 0, Math, sumsq, "SUMSQ(number1, [number2], ...)", "Adds the squares of numbers."),
-    func!("SUMPRODUCT", 1, VAR, ALL, 0, Math, sumproduct, "SUMPRODUCT(array1, [array2], ...)", "Multiplies matching items of arrays and adds up the results."),
-    func!("SUMIF", 2, 3, arg(0) | arg(2), 0, Math, sumif, "SUMIF(range, criteria, [sum_range])", "Adds the cells that meet a condition."),
-    func!("SUMIFS", 3, VAR, 0xAAAA_AAAB, 0, Math, sumifs, "SUMIFS(sum_range, range1, criteria1, [range2, criteria2], ...)", "Adds the cells that meet every one of several conditions."),
-    func!("SUMX2MY2", 2, 2, ALL, 0, Math, sumx2my2, "SUMX2MY2(array_x, array_y)", "Adds the differences of the squares of matching items."),
-    func!("SUMX2PY2", 2, 2, ALL, 0, Math, sumx2py2, "SUMX2PY2(array_x, array_y)", "Adds the sums of the squares of matching items."),
-    func!("SUMXMY2", 2, 2, ALL, 0, Math, sumxmy2, "SUMXMY2(array_x, array_y)", "Adds the squares of the differences of matching items."),
-    func!("SUBTOTAL", 2, VAR, !1, 0, Math, subtotal, "SUBTOTAL(function_code, range1, [range2], ...)", "Aggregates a list (9 sums, 1 averages, 2 counts…), skipping other subtotals."),
-    func!("SERIESSUM", 4, 4, arg(3), 0, Math, seriessum, "SERIESSUM(x, n, m, coefficients)", "Adds up a power series."),
-    func!("ABS", 1, 1, NONE, 0, Math, abs, "ABS(number)", "Gives a number without its sign."),
-    func!("SIGN", 1, 1, NONE, 0, Math, sign, "SIGN(number)", "Gives 1, 0 or -1 for a positive, zero or negative number."),
-    func!("INT", 1, 1, NONE, 0, Math, int, "INT(number)", "Rounds a number down to the nearest whole number."),
-    func!("TRUNC", 1, 2, NONE, 0, Math, trunc, "TRUNC(number, [digits])", "Cuts a number off at a number of decimal places."),
-    func!("ROUND", 2, 2, NONE, 0, Math, round, "ROUND(number, digits)", "Rounds a number to a number of decimal places."),
-    func!("ROUNDUP", 2, 2, NONE, 0, Math, roundup, "ROUNDUP(number, digits)", "Rounds a number away from zero."),
-    func!("ROUNDDOWN", 2, 2, NONE, 0, Math, rounddown, "ROUNDDOWN(number, digits)", "Rounds a number towards zero."),
-    func!("MROUND", 2, 2, NONE, 0, Math, mround, "MROUND(number, multiple)", "Rounds a number to the nearest multiple."),
-    func!("CEILING", 1, 2, NONE, 0, Math, ceiling, "CEILING(number, [significance])", "Rounds a number up to the nearest multiple."),
-    func!("FLOOR", 1, 2, NONE, 0, Math, floor, "FLOOR(number, [significance])", "Rounds a number down to the nearest multiple."),
-    func!("CEILING.MATH", 1, 3, NONE, XLFN, Math, ceiling_math, "CEILING.MATH(number, [significance], [mode])", "Rounds a number up to the nearest multiple, with control over negative numbers."),
-    func!("FLOOR.MATH", 1, 3, NONE, XLFN, Math, floor_math, "FLOOR.MATH(number, [significance], [mode])", "Rounds a number down to the nearest multiple, with control over negative numbers."),
-    func!("CEILING.PRECISE", 1, 2, NONE, XLFN, Math, ceiling_precise, "CEILING.PRECISE(number, [significance])", "Rounds a number up to the nearest multiple, whatever its sign."),
-    func!("ISO.CEILING", 1, 2, NONE, 0, Math, ceiling_precise, "ISO.CEILING(number, [significance])", "Rounds a number up to the nearest multiple, whatever its sign."),
-    func!("FLOOR.PRECISE", 1, 2, NONE, XLFN, Math, floor_precise, "FLOOR.PRECISE(number, [significance])", "Rounds a number down to the nearest multiple, whatever its sign."),
-    func!("EVEN", 1, 1, NONE, 0, Math, even, "EVEN(number)", "Rounds a number away from zero to the nearest even whole number."),
-    func!("ODD", 1, 1, NONE, 0, Math, odd, "ODD(number)", "Rounds a number away from zero to the nearest odd whole number."),
-    func!("MOD", 2, 2, NONE, 0, Math, mod_, "MOD(number, divisor)", "Gives the remainder of a division."),
-    func!("QUOTIENT", 2, 2, NONE, 0, Math, quotient, "QUOTIENT(numerator, denominator)", "Gives the whole-number part of a division."),
-    func!("POWER", 2, 2, NONE, 0, Math, power, "POWER(number, power)", "Raises a number to a power."),
-    func!("SQRT", 1, 1, NONE, 0, Math, sqrt, "SQRT(number)", "Gives the square root of a number."),
-    func!("SQRTPI", 1, 1, NONE, 0, Math, sqrtpi, "SQRTPI(number)", "Gives the square root of a number times pi."),
-    func!("EXP", 1, 1, NONE, 0, Math, exp, "EXP(number)", "Raises e to a power."),
-    func!("LN", 1, 1, NONE, 0, Math, ln, "LN(number)", "Gives the natural logarithm of a number."),
-    func!("LOG", 1, 2, NONE, 0, Math, log, "LOG(number, [base])", "Gives the logarithm of a number to a base (10 unless stated)."),
-    func!("LOG10", 1, 1, NONE, 0, Math, log10, "LOG10(number)", "Gives the base-10 logarithm of a number."),
+    func!(
+        "SUM",
+        1,
+        VAR,
+        ALL,
+        0,
+        Math,
+        sum,
+        "SUM(number1, [number2], ...)",
+        "Adds numbers together."
+    ),
+    func!(
+        "PRODUCT",
+        1,
+        VAR,
+        ALL,
+        0,
+        Math,
+        product,
+        "PRODUCT(number1, [number2], ...)",
+        "Multiplies numbers together."
+    ),
+    func!(
+        "SUMSQ",
+        1,
+        VAR,
+        ALL,
+        0,
+        Math,
+        sumsq,
+        "SUMSQ(number1, [number2], ...)",
+        "Adds the squares of numbers."
+    ),
+    func!(
+        "SUMPRODUCT",
+        1,
+        VAR,
+        ALL,
+        ARRAY_NATIVE,
+        Math,
+        sumproduct,
+        "SUMPRODUCT(array1, [array2], ...)",
+        "Multiplies matching items of arrays and adds up the results."
+    ),
+    func!(
+        "SUMIF",
+        2,
+        3,
+        arg(0) | arg(2),
+        0,
+        Math,
+        sumif,
+        "SUMIF(range, criteria, [sum_range])",
+        "Adds the cells that meet a condition."
+    ),
+    func!(
+        "SUMIFS",
+        3,
+        VAR,
+        0xAAAA_AAAB,
+        0,
+        Math,
+        sumifs,
+        "SUMIFS(sum_range, range1, criteria1, [range2, criteria2], ...)",
+        "Adds the cells that meet every one of several conditions."
+    ),
+    func!(
+        "SUMX2MY2",
+        2,
+        2,
+        ALL,
+        0,
+        Math,
+        sumx2my2,
+        "SUMX2MY2(array_x, array_y)",
+        "Adds the differences of the squares of matching items."
+    ),
+    func!(
+        "SUMX2PY2",
+        2,
+        2,
+        ALL,
+        0,
+        Math,
+        sumx2py2,
+        "SUMX2PY2(array_x, array_y)",
+        "Adds the sums of the squares of matching items."
+    ),
+    func!(
+        "SUMXMY2",
+        2,
+        2,
+        ALL,
+        0,
+        Math,
+        sumxmy2,
+        "SUMXMY2(array_x, array_y)",
+        "Adds the squares of the differences of matching items."
+    ),
+    func!(
+        "SUBTOTAL",
+        2,
+        VAR,
+        !1,
+        0,
+        Math,
+        subtotal,
+        "SUBTOTAL(function_code, range1, [range2], ...)",
+        "Aggregates a list (9 sums, 1 averages, 2 counts…), skipping other subtotals."
+    ),
+    func!(
+        "SERIESSUM",
+        4,
+        4,
+        arg(3),
+        0,
+        Math,
+        seriessum,
+        "SERIESSUM(x, n, m, coefficients)",
+        "Adds up a power series."
+    ),
+    func!(
+        "ABS",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        abs,
+        "ABS(number)",
+        "Gives a number without its sign."
+    ),
+    func!(
+        "SIGN",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        sign,
+        "SIGN(number)",
+        "Gives 1, 0 or -1 for a positive, zero or negative number."
+    ),
+    func!(
+        "INT",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        int,
+        "INT(number)",
+        "Rounds a number down to the nearest whole number."
+    ),
+    func!(
+        "TRUNC",
+        1,
+        2,
+        NONE,
+        0,
+        Math,
+        trunc,
+        "TRUNC(number, [digits])",
+        "Cuts a number off at a number of decimal places."
+    ),
+    func!(
+        "ROUND",
+        2,
+        2,
+        NONE,
+        0,
+        Math,
+        round,
+        "ROUND(number, digits)",
+        "Rounds a number to a number of decimal places."
+    ),
+    func!(
+        "ROUNDUP",
+        2,
+        2,
+        NONE,
+        0,
+        Math,
+        roundup,
+        "ROUNDUP(number, digits)",
+        "Rounds a number away from zero."
+    ),
+    func!(
+        "ROUNDDOWN",
+        2,
+        2,
+        NONE,
+        0,
+        Math,
+        rounddown,
+        "ROUNDDOWN(number, digits)",
+        "Rounds a number towards zero."
+    ),
+    func!(
+        "MROUND",
+        2,
+        2,
+        NONE,
+        0,
+        Math,
+        mround,
+        "MROUND(number, multiple)",
+        "Rounds a number to the nearest multiple."
+    ),
+    func!(
+        "CEILING",
+        1,
+        2,
+        NONE,
+        0,
+        Math,
+        ceiling,
+        "CEILING(number, [significance])",
+        "Rounds a number up to the nearest multiple."
+    ),
+    func!(
+        "FLOOR",
+        1,
+        2,
+        NONE,
+        0,
+        Math,
+        floor,
+        "FLOOR(number, [significance])",
+        "Rounds a number down to the nearest multiple."
+    ),
+    func!(
+        "CEILING.MATH",
+        1,
+        3,
+        NONE,
+        XLFN,
+        Math,
+        ceiling_math,
+        "CEILING.MATH(number, [significance], [mode])",
+        "Rounds a number up to the nearest multiple, with control over negative numbers."
+    ),
+    func!(
+        "FLOOR.MATH",
+        1,
+        3,
+        NONE,
+        XLFN,
+        Math,
+        floor_math,
+        "FLOOR.MATH(number, [significance], [mode])",
+        "Rounds a number down to the nearest multiple, with control over negative numbers."
+    ),
+    func!(
+        "CEILING.PRECISE",
+        1,
+        2,
+        NONE,
+        XLFN,
+        Math,
+        ceiling_precise,
+        "CEILING.PRECISE(number, [significance])",
+        "Rounds a number up to the nearest multiple, whatever its sign."
+    ),
+    func!(
+        "ISO.CEILING",
+        1,
+        2,
+        NONE,
+        0,
+        Math,
+        ceiling_precise,
+        "ISO.CEILING(number, [significance])",
+        "Rounds a number up to the nearest multiple, whatever its sign."
+    ),
+    func!(
+        "FLOOR.PRECISE",
+        1,
+        2,
+        NONE,
+        XLFN,
+        Math,
+        floor_precise,
+        "FLOOR.PRECISE(number, [significance])",
+        "Rounds a number down to the nearest multiple, whatever its sign."
+    ),
+    func!(
+        "EVEN",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        even,
+        "EVEN(number)",
+        "Rounds a number away from zero to the nearest even whole number."
+    ),
+    func!(
+        "ODD",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        odd,
+        "ODD(number)",
+        "Rounds a number away from zero to the nearest odd whole number."
+    ),
+    func!(
+        "MOD",
+        2,
+        2,
+        NONE,
+        0,
+        Math,
+        mod_,
+        "MOD(number, divisor)",
+        "Gives the remainder of a division."
+    ),
+    func!(
+        "QUOTIENT",
+        2,
+        2,
+        NONE,
+        0,
+        Math,
+        quotient,
+        "QUOTIENT(numerator, denominator)",
+        "Gives the whole-number part of a division."
+    ),
+    func!(
+        "POWER",
+        2,
+        2,
+        NONE,
+        0,
+        Math,
+        power,
+        "POWER(number, power)",
+        "Raises a number to a power."
+    ),
+    func!(
+        "SQRT",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        sqrt,
+        "SQRT(number)",
+        "Gives the square root of a number."
+    ),
+    func!(
+        "SQRTPI",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        sqrtpi,
+        "SQRTPI(number)",
+        "Gives the square root of a number times pi."
+    ),
+    func!(
+        "EXP",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        exp,
+        "EXP(number)",
+        "Raises e to a power."
+    ),
+    func!(
+        "LN",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        ln,
+        "LN(number)",
+        "Gives the natural logarithm of a number."
+    ),
+    func!(
+        "LOG",
+        1,
+        2,
+        NONE,
+        0,
+        Math,
+        log,
+        "LOG(number, [base])",
+        "Gives the logarithm of a number to a base (10 unless stated)."
+    ),
+    func!(
+        "LOG10",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        log10,
+        "LOG10(number)",
+        "Gives the base-10 logarithm of a number."
+    ),
     func!("PI", 0, 0, NONE, 0, Math, pi, "PI()", "The number pi."),
-    func!("RAND", 0, 0, NONE, VOLATILE, Math, rand, "RAND()", "Gives a random number from 0 up to 1."),
-    func!("RANDBETWEEN", 2, 2, NONE, VOLATILE, Math, randbetween, "RANDBETWEEN(bottom, top)", "Gives a random whole number between two bounds."),
-    func!("SIN", 1, 1, NONE, 0, Math, sin, "SIN(angle)", "Gives the sine of an angle in radians."),
-    func!("COS", 1, 1, NONE, 0, Math, cos, "COS(angle)", "Gives the cosine of an angle in radians."),
-    func!("TAN", 1, 1, NONE, 0, Math, tan, "TAN(angle)", "Gives the tangent of an angle in radians."),
-    func!("ASIN", 1, 1, NONE, 0, Math, asin, "ASIN(number)", "Gives the angle whose sine is a number."),
-    func!("ACOS", 1, 1, NONE, 0, Math, acos, "ACOS(number)", "Gives the angle whose cosine is a number."),
-    func!("ATAN", 1, 1, NONE, 0, Math, atan, "ATAN(number)", "Gives the angle whose tangent is a number."),
-    func!("ATAN2", 2, 2, NONE, 0, Math, atan2, "ATAN2(x, y)", "Gives the angle from the x-axis to the point (x, y)."),
-    func!("SINH", 1, 1, NONE, 0, Math, sinh, "SINH(number)", "Gives the hyperbolic sine of a number."),
-    func!("COSH", 1, 1, NONE, 0, Math, cosh, "COSH(number)", "Gives the hyperbolic cosine of a number."),
-    func!("TANH", 1, 1, NONE, 0, Math, tanh, "TANH(number)", "Gives the hyperbolic tangent of a number."),
-    func!("ASINH", 1, 1, NONE, 0, Math, asinh, "ASINH(number)", "Gives the inverse hyperbolic sine of a number."),
-    func!("ACOSH", 1, 1, NONE, 0, Math, acosh, "ACOSH(number)", "Gives the inverse hyperbolic cosine of a number."),
-    func!("ATANH", 1, 1, NONE, 0, Math, atanh, "ATANH(number)", "Gives the inverse hyperbolic tangent of a number."),
-    func!("SEC", 1, 1, NONE, XLFN, Math, sec, "SEC(angle)", "Gives the secant of an angle in radians."),
-    func!("CSC", 1, 1, NONE, XLFN, Math, csc, "CSC(angle)", "Gives the cosecant of an angle in radians."),
-    func!("COT", 1, 1, NONE, XLFN, Math, cot, "COT(angle)", "Gives the cotangent of an angle in radians."),
-    func!("SECH", 1, 1, NONE, XLFN, Math, sech, "SECH(number)", "Gives the hyperbolic secant of a number."),
-    func!("CSCH", 1, 1, NONE, XLFN, Math, csch, "CSCH(number)", "Gives the hyperbolic cosecant of a number."),
-    func!("COTH", 1, 1, NONE, XLFN, Math, coth, "COTH(number)", "Gives the hyperbolic cotangent of a number."),
-    func!("ACOT", 1, 1, NONE, XLFN, Math, acot, "ACOT(number)", "Gives the angle whose cotangent is a number."),
-    func!("ACOTH", 1, 1, NONE, XLFN, Math, acoth, "ACOTH(number)", "Gives the inverse hyperbolic cotangent of a number."),
-    func!("DEGREES", 1, 1, NONE, 0, Math, degrees, "DEGREES(radians)", "Converts radians to degrees."),
-    func!("RADIANS", 1, 1, NONE, 0, Math, radians, "RADIANS(degrees)", "Converts degrees to radians."),
-    func!("FACT", 1, 1, NONE, 0, Math, fact, "FACT(number)", "Gives the factorial of a number."),
-    func!("FACTDOUBLE", 1, 1, NONE, 0, Math, factdouble, "FACTDOUBLE(number)", "Gives the double factorial of a number."),
-    func!("COMBIN", 2, 2, NONE, 0, Math, combin, "COMBIN(n, k)", "Counts the ways to choose k items from n."),
-    func!("COMBINA", 2, 2, NONE, XLFN, Math, combina, "COMBINA(n, k)", "Counts the ways to choose k items from n when items may repeat."),
-    func!("PERMUT", 2, 2, NONE, 0, Statistical, permut, "PERMUT(n, k)", "Counts the ordered arrangements of k items from n."),
-    func!("PERMUTATIONA", 2, 2, NONE, XLFN, Statistical, permutationa, "PERMUTATIONA(n, k)", "Counts the ordered arrangements of k items from n when items may repeat."),
-    func!("GCD", 1, VAR, ALL, 0, Math, gcd, "GCD(number1, [number2], ...)", "Gives the greatest common divisor."),
-    func!("LCM", 1, VAR, ALL, 0, Math, lcm, "LCM(number1, [number2], ...)", "Gives the least common multiple."),
-    func!("MULTINOMIAL", 1, VAR, ALL, 0, Math, multinomial, "MULTINOMIAL(number1, [number2], ...)", "Gives the multinomial coefficient of a set of numbers."),
-    func!("ROMAN", 1, 2, NONE, 0, Math, roman, "ROMAN(number, [form])", "Writes a number in Roman numerals."),
-    func!("ARABIC", 1, 1, NONE, XLFN, Math, arabic, "ARABIC(text)", "Reads a Roman numeral as a number."),
-    func!("BASE", 2, 3, NONE, XLFN, Math, base, "BASE(number, radix, [min_length])", "Writes a number in another base."),
-    func!("DECIMAL", 2, 2, NONE, XLFN, Math, decimal, "DECIMAL(text, radix)", "Reads a number written in another base."),
-    func!("MMULT", 2, 2, ALL, 0, Math, mmult, "MMULT(array1, array2)", "Multiplies two matrices."),
-    func!("MDETERM", 1, 1, ALL, 0, Math, mdeterm, "MDETERM(array)", "Gives the determinant of a square matrix."),
-    func!("MINVERSE", 1, 1, ALL, 0, Math, minverse, "MINVERSE(array)", "Gives the inverse of a square matrix."),
-    func!("MUNIT", 1, 1, NONE, XLFN, Math, munit, "MUNIT(dimension)", "Gives the identity matrix of a given size."),
+    func!(
+        "RAND",
+        0,
+        0,
+        NONE,
+        VOLATILE,
+        Math,
+        rand,
+        "RAND()",
+        "Gives a random number from 0 up to 1."
+    ),
+    func!(
+        "RANDBETWEEN",
+        2,
+        2,
+        NONE,
+        VOLATILE,
+        Math,
+        randbetween,
+        "RANDBETWEEN(bottom, top)",
+        "Gives a random whole number between two bounds."
+    ),
+    func!(
+        "SIN",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        sin,
+        "SIN(angle)",
+        "Gives the sine of an angle in radians."
+    ),
+    func!(
+        "COS",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        cos,
+        "COS(angle)",
+        "Gives the cosine of an angle in radians."
+    ),
+    func!(
+        "TAN",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        tan,
+        "TAN(angle)",
+        "Gives the tangent of an angle in radians."
+    ),
+    func!(
+        "ASIN",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        asin,
+        "ASIN(number)",
+        "Gives the angle whose sine is a number."
+    ),
+    func!(
+        "ACOS",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        acos,
+        "ACOS(number)",
+        "Gives the angle whose cosine is a number."
+    ),
+    func!(
+        "ATAN",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        atan,
+        "ATAN(number)",
+        "Gives the angle whose tangent is a number."
+    ),
+    func!(
+        "ATAN2",
+        2,
+        2,
+        NONE,
+        0,
+        Math,
+        atan2,
+        "ATAN2(x, y)",
+        "Gives the angle from the x-axis to the point (x, y)."
+    ),
+    func!(
+        "SINH",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        sinh,
+        "SINH(number)",
+        "Gives the hyperbolic sine of a number."
+    ),
+    func!(
+        "COSH",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        cosh,
+        "COSH(number)",
+        "Gives the hyperbolic cosine of a number."
+    ),
+    func!(
+        "TANH",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        tanh,
+        "TANH(number)",
+        "Gives the hyperbolic tangent of a number."
+    ),
+    func!(
+        "ASINH",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        asinh,
+        "ASINH(number)",
+        "Gives the inverse hyperbolic sine of a number."
+    ),
+    func!(
+        "ACOSH",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        acosh,
+        "ACOSH(number)",
+        "Gives the inverse hyperbolic cosine of a number."
+    ),
+    func!(
+        "ATANH",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        atanh,
+        "ATANH(number)",
+        "Gives the inverse hyperbolic tangent of a number."
+    ),
+    func!(
+        "SEC",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Math,
+        sec,
+        "SEC(angle)",
+        "Gives the secant of an angle in radians."
+    ),
+    func!(
+        "CSC",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Math,
+        csc,
+        "CSC(angle)",
+        "Gives the cosecant of an angle in radians."
+    ),
+    func!(
+        "COT",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Math,
+        cot,
+        "COT(angle)",
+        "Gives the cotangent of an angle in radians."
+    ),
+    func!(
+        "SECH",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Math,
+        sech,
+        "SECH(number)",
+        "Gives the hyperbolic secant of a number."
+    ),
+    func!(
+        "CSCH",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Math,
+        csch,
+        "CSCH(number)",
+        "Gives the hyperbolic cosecant of a number."
+    ),
+    func!(
+        "COTH",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Math,
+        coth,
+        "COTH(number)",
+        "Gives the hyperbolic cotangent of a number."
+    ),
+    func!(
+        "ACOT",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Math,
+        acot,
+        "ACOT(number)",
+        "Gives the angle whose cotangent is a number."
+    ),
+    func!(
+        "ACOTH",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Math,
+        acoth,
+        "ACOTH(number)",
+        "Gives the inverse hyperbolic cotangent of a number."
+    ),
+    func!(
+        "DEGREES",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        degrees,
+        "DEGREES(radians)",
+        "Converts radians to degrees."
+    ),
+    func!(
+        "RADIANS",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        radians,
+        "RADIANS(degrees)",
+        "Converts degrees to radians."
+    ),
+    func!(
+        "FACT",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        fact,
+        "FACT(number)",
+        "Gives the factorial of a number."
+    ),
+    func!(
+        "FACTDOUBLE",
+        1,
+        1,
+        NONE,
+        0,
+        Math,
+        factdouble,
+        "FACTDOUBLE(number)",
+        "Gives the double factorial of a number."
+    ),
+    func!(
+        "COMBIN",
+        2,
+        2,
+        NONE,
+        0,
+        Math,
+        combin,
+        "COMBIN(n, k)",
+        "Counts the ways to choose k items from n."
+    ),
+    func!(
+        "COMBINA",
+        2,
+        2,
+        NONE,
+        XLFN,
+        Math,
+        combina,
+        "COMBINA(n, k)",
+        "Counts the ways to choose k items from n when items may repeat."
+    ),
+    func!(
+        "PERMUT",
+        2,
+        2,
+        NONE,
+        0,
+        Statistical,
+        permut,
+        "PERMUT(n, k)",
+        "Counts the ordered arrangements of k items from n."
+    ),
+    func!(
+        "PERMUTATIONA",
+        2,
+        2,
+        NONE,
+        XLFN,
+        Statistical,
+        permutationa,
+        "PERMUTATIONA(n, k)",
+        "Counts the ordered arrangements of k items from n when items may repeat."
+    ),
+    func!(
+        "GCD",
+        1,
+        VAR,
+        ALL,
+        0,
+        Math,
+        gcd,
+        "GCD(number1, [number2], ...)",
+        "Gives the greatest common divisor."
+    ),
+    func!(
+        "LCM",
+        1,
+        VAR,
+        ALL,
+        0,
+        Math,
+        lcm,
+        "LCM(number1, [number2], ...)",
+        "Gives the least common multiple."
+    ),
+    func!(
+        "MULTINOMIAL",
+        1,
+        VAR,
+        ALL,
+        0,
+        Math,
+        multinomial,
+        "MULTINOMIAL(number1, [number2], ...)",
+        "Gives the multinomial coefficient of a set of numbers."
+    ),
+    func!(
+        "ROMAN",
+        1,
+        2,
+        NONE,
+        0,
+        Math,
+        roman,
+        "ROMAN(number, [form])",
+        "Writes a number in Roman numerals."
+    ),
+    func!(
+        "ARABIC",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Math,
+        arabic,
+        "ARABIC(text)",
+        "Reads a Roman numeral as a number."
+    ),
+    func!(
+        "BASE",
+        2,
+        3,
+        NONE,
+        XLFN,
+        Math,
+        base,
+        "BASE(number, radix, [min_length])",
+        "Writes a number in another base."
+    ),
+    func!(
+        "DECIMAL",
+        2,
+        2,
+        NONE,
+        XLFN,
+        Math,
+        decimal,
+        "DECIMAL(text, radix)",
+        "Reads a number written in another base."
+    ),
+    func!(
+        "MMULT",
+        2,
+        2,
+        ALL,
+        ARRAY_NATIVE,
+        Math,
+        mmult,
+        "MMULT(array1, array2)",
+        "Multiplies two matrices."
+    ),
+    func!(
+        "MDETERM",
+        1,
+        1,
+        ALL,
+        ARRAY_NATIVE,
+        Math,
+        mdeterm,
+        "MDETERM(array)",
+        "Gives the determinant of a square matrix."
+    ),
+    func!(
+        "MINVERSE",
+        1,
+        1,
+        ALL,
+        ARRAY_NATIVE,
+        Math,
+        minverse,
+        "MINVERSE(array)",
+        "Gives the inverse of a square matrix."
+    ),
+    func!(
+        "MUNIT",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Math,
+        munit,
+        "MUNIT(dimension)",
+        "Gives the identity matrix of a given size."
+    ),
 ];

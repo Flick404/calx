@@ -65,8 +65,10 @@ fn main() {
             continue;
         }
         if let Some(rest) = line.strip_prefix('@') {
-            let (target, input) =
-                rest.split_once(" := ").or_else(|| rest.split_once('\t')).unwrap_or((rest, ""));
+            let (target, input) = rest
+                .split_once(" := ")
+                .or_else(|| rest.split_once('\t'))
+                .unwrap_or((rest, ""));
             let (sheet, cell) = target.split_once('!').expect("fixture needs sheet!cell");
             let index = match wb.sheet_index(sheet) {
                 Some(i) => i,
@@ -78,7 +80,9 @@ fn main() {
         } else {
             // A leading `~` asks the reference program to treat the formula
             // as an ordinary one rather than an array formula.
-            let ok = wb.set_input(0, row, 0, line.trim_start_matches('~')).is_ok();
+            let ok = wb
+                .set_input(0, row, 0, line.trim_start_matches('~'))
+                .is_ok();
             formulas.push((row, line.to_string(), ok));
             row += 1;
         }
@@ -96,11 +100,19 @@ fn main() {
     }
     for (r, src, ok) in &formulas {
         if !*ok {
-            println!("{{\"k\":\"bad\",\"row\":{},\"src\":{}}}", r + 1, json_string(src));
+            println!(
+                "{{\"k\":\"bad\",\"row\":{},\"src\":{}}}",
+                r + 1,
+                json_string(src)
+            );
             continue;
         }
         let cell = wb.cell(0, *r, 0).expect("formula cell");
-        let xlsx = cell.formula.as_ref().map(|f| wb.print_expr(&f.expr, true)).unwrap_or_default();
+        let xlsx = cell
+            .formula
+            .as_ref()
+            .map(|f| wb.print_expr(&f.expr, true))
+            .unwrap_or_default();
         println!(
             "{{\"k\":\"f\",\"row\":{},\"src\":{},\"xlsx\":{},{}}}",
             r + 1,

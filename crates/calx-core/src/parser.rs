@@ -94,7 +94,11 @@ fn is_ident_char(c: char) -> bool {
 
 impl<'a> Lexer<'a> {
     fn new(src: &'a str) -> Lexer<'a> {
-        Lexer { src, bytes: src.as_bytes(), pos: 0 }
+        Lexer {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
     }
 
     fn peek_char(&self) -> Option<char> {
@@ -106,7 +110,10 @@ impl<'a> Lexer<'a> {
     }
 
     fn err<T>(&self, message: impl Into<String>, pos: usize) -> Result<T, ParseError> {
-        Err(ParseError { message: message.into(), pos })
+        Err(ParseError {
+            message: message.into(),
+            pos,
+        })
     }
 
     /// `$`-optional column letters starting at `i`.
@@ -151,7 +158,15 @@ impl<'a> Lexer<'a> {
     fn scan_cell(&self, i: usize) -> Option<(CellRef, usize)> {
         let (abs_col, col, j) = self.scan_col(i)?;
         let (abs_row, row, k) = self.scan_row(j)?;
-        Some((CellRef { row, col, abs_row, abs_col }, k))
+        Some((
+            CellRef {
+                row,
+                col,
+                abs_row,
+                abs_col,
+            },
+            k,
+        ))
     }
 
     /// True when a reference may end at `i`: the next character must not
@@ -181,10 +196,23 @@ impl<'a> Lexer<'a> {
         if let Some((abs1, c1, j)) = self.scan_col(i) {
             if self.bytes.get(j) == Some(&b':') {
                 if let Some((abs2, c2, k)) = self.scan_col(j + 1) {
-                    let next_is_digit = self.bytes.get(k).is_some_and(|b| b.is_ascii_digit() || *b == b'$');
+                    let next_is_digit = self
+                        .bytes
+                        .get(k)
+                        .is_some_and(|b| b.is_ascii_digit() || *b == b'$');
                     if self.ref_boundary(k) && !next_is_digit {
-                        let a = CellRef { row: 0, col: c1, abs_row: true, abs_col: abs1 };
-                        let b = CellRef { row: MAX_ROWS - 1, col: c2, abs_row: true, abs_col: abs2 };
+                        let a = CellRef {
+                            row: 0,
+                            col: c1,
+                            abs_row: true,
+                            abs_col: abs1,
+                        };
+                        let b = CellRef {
+                            row: MAX_ROWS - 1,
+                            col: c2,
+                            abs_row: true,
+                            abs_col: abs2,
+                        };
                         return Some((Tok::Range(a, b, RangeKind::Cols), k));
                     }
                 }
@@ -194,8 +222,18 @@ impl<'a> Lexer<'a> {
             if self.bytes.get(j) == Some(&b':') {
                 if let Some((abs2, r2, k)) = self.scan_row(j + 1) {
                     if self.ref_boundary(k) && self.bytes.get(k) != Some(&b'.') {
-                        let a = CellRef { row: r1, col: 0, abs_row: abs1, abs_col: true };
-                        let b = CellRef { row: r2, col: MAX_COLS - 1, abs_row: abs2, abs_col: true };
+                        let a = CellRef {
+                            row: r1,
+                            col: 0,
+                            abs_row: abs1,
+                            abs_col: true,
+                        };
+                        let b = CellRef {
+                            row: r2,
+                            col: MAX_COLS - 1,
+                            abs_row: abs2,
+                            abs_col: true,
+                        };
                         return Some((Tok::Range(a, b, RangeKind::Rows), k));
                     }
                 }
@@ -283,7 +321,9 @@ impl<'a> Lexer<'a> {
                 let mut i = start + 1;
                 loop {
                     match self.char_at(i) {
-                        None => return self.err("A text value is missing its closing quote.", start),
+                        None => {
+                            return self.err("A text value is missing its closing quote.", start)
+                        }
                         Some('"') => {
                             if self.bytes.get(i + 1) == Some(&b'"') {
                                 s.push('"');
@@ -307,7 +347,9 @@ impl<'a> Lexer<'a> {
                 let mut i = start + 1;
                 loop {
                     match self.char_at(i) {
-                        None => return self.err("A sheet name is missing its closing quote.", start),
+                        None => {
+                            return self.err("A sheet name is missing its closing quote.", start)
+                        }
                         Some('\'') => {
                             if self.bytes.get(i + 1) == Some(&b'\'') {
                                 s.push('\'');
@@ -411,7 +453,10 @@ impl<'a> Parser<'a> {
     }
 
     fn err<T>(&self, message: impl Into<String>) -> Result<T, ParseError> {
-        Err(ParseError { message: message.into(), pos: self.pos() })
+        Err(ParseError {
+            message: message.into(),
+            pos: self.pos(),
+        })
     }
 
     fn sheet(&self, name: &str) -> SheetRef {
@@ -513,7 +558,12 @@ impl<'a> Parser<'a> {
                 }
             }
             Tok::Cell(at) => Expr::Cell { sheet: None, at },
-            Tok::Range(a, b, kind) => Expr::Range { sheet: None, a, b, kind },
+            Tok::Range(a, b, kind) => Expr::Range {
+                sheet: None,
+                a,
+                b,
+                kind,
+            },
             Tok::Ident(name) => {
                 if *self.peek() == Tok::LParen {
                     self.advance();
@@ -528,13 +578,22 @@ impl<'a> Parser<'a> {
                 }
             }
             Tok::End => {
-                return Err(ParseError { message: "The formula is incomplete.".into(), pos: start })
+                return Err(ParseError {
+                    message: "The formula is incomplete.".into(),
+                    pos: start,
+                })
             }
             Tok::RParen => {
-                return Err(ParseError { message: "Unexpected `)`.".into(), pos: start })
+                return Err(ParseError {
+                    message: "Unexpected `)`.".into(),
+                    pos: start,
+                })
             }
             Tok::Comma => {
-                return Err(ParseError { message: "Unexpected `,`.".into(), pos: start })
+                return Err(ParseError {
+                    message: "Unexpected `,`.".into(),
+                    pos: start,
+                })
             }
             other => {
                 return Err(ParseError {
@@ -586,7 +645,9 @@ impl<'a> Parser<'a> {
             None => Ok(Expr::UnknownFunc(Arc::from(upper), args)),
             Some(spec) => {
                 let n = args.len();
-                if n < spec.min_args as usize || (spec.max_args != u8::MAX && n > spec.max_args as usize) {
+                if n < spec.min_args as usize
+                    || (spec.max_args != u8::MAX && n > spec.max_args as usize)
+                {
                     let want = if spec.max_args == u8::MAX {
                         format!("at least {}", spec.min_args)
                     } else if spec.min_args == spec.max_args {
@@ -630,7 +691,11 @@ impl<'a> Parser<'a> {
                 Tok::Err(e) if !negative => Value::Error(e),
                 Tok::Ident(w) if !negative && w.eq_ignore_ascii_case("true") => Value::Bool(true),
                 Tok::Ident(w) if !negative && w.eq_ignore_ascii_case("false") => Value::Bool(false),
-                _ => return self.err("An array constant can only hold numbers, text, TRUE/FALSE and errors."),
+                _ => {
+                    return self.err(
+                        "An array constant can only hold numbers, text, TRUE/FALSE and errors.",
+                    )
+                }
             };
             rows.last_mut().unwrap().push(v);
             match self.advance() {
@@ -695,7 +760,12 @@ pub fn parse_formula(src: &str, ctx: &dyn ParseContext) -> Result<Expr, ParseErr
             break;
         }
     }
-    let mut parser = Parser { toks, i: 0, ctx, depth: 0 };
+    let mut parser = Parser {
+        toks,
+        i: 0,
+        ctx,
+        depth: 0,
+    };
     if *parser.peek() == Tok::End {
         return parser.err("The formula is empty.");
     }
@@ -726,12 +796,18 @@ mod tests {
     }
 
     fn name_of(id: SheetId) -> Option<String> {
-        ["Sheet1", "Data", "My Sheet"].get(id as usize).map(|s| s.to_string())
+        ["Sheet1", "Data", "My Sheet"]
+            .get(id as usize)
+            .map(|s| s.to_string())
     }
 
     fn round(src: &str) -> String {
         let e = parse_formula(src, &Sheets).unwrap_or_else(|e| panic!("{src}: {e}"));
-        Printer { sheet_name: &name_of, xlsx: false }.print(&e)
+        Printer {
+            sheet_name: &name_of,
+            xlsx: false,
+        }
+        .print(&e)
     }
 
     #[test]
@@ -816,8 +892,13 @@ mod tests {
 
     #[test]
     fn errors_have_messages() {
-        for src in ["", "=", "1+", "SUM(1", "(1+2", "1)", "\"open", "A1 B1", "{1,2;3}", "$", "1,2"] {
-            assert!(parse_formula(src, &NoSheets).is_err(), "{src:?} should not parse");
+        for src in [
+            "", "=", "1+", "SUM(1", "(1+2", "1)", "\"open", "A1 B1", "{1,2;3}", "$", "1,2",
+        ] {
+            assert!(
+                parse_formula(src, &NoSheets).is_err(),
+                "{src:?} should not parse"
+            );
         }
         let e = parse_formula("=PI(1)", &NoSheets).unwrap_err();
         assert!(e.message.contains("PI"), "{}", e.message);
@@ -826,10 +907,22 @@ mod tests {
     #[test]
     fn names_that_look_like_cells_are_cells() {
         // LOG10 without parentheses is column LOG, row 10.
-        assert!(matches!(parse_formula("LOG10", &NoSheets).unwrap(), Expr::Cell { .. }));
-        assert!(matches!(parse_formula("LOG10(5)", &NoSheets).unwrap(), Expr::Func(..)));
+        assert!(matches!(
+            parse_formula("LOG10", &NoSheets).unwrap(),
+            Expr::Cell { .. }
+        ));
+        assert!(matches!(
+            parse_formula("LOG10(5)", &NoSheets).unwrap(),
+            Expr::Func(..)
+        ));
         // Beyond the last column it is a name.
-        assert!(matches!(parse_formula("XFE1", &NoSheets).unwrap(), Expr::Name(_)));
-        assert!(matches!(parse_formula("A1048577", &NoSheets).unwrap(), Expr::Name(_)));
+        assert!(matches!(
+            parse_formula("XFE1", &NoSheets).unwrap(),
+            Expr::Name(_)
+        ));
+        assert!(matches!(
+            parse_formula("A1048577", &NoSheets).unwrap(),
+            Expr::Name(_)
+        ));
     }
 }

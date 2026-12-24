@@ -20,11 +20,23 @@ pub struct Area {
 
 impl Area {
     pub fn new(sheet: SheetId, r1: u32, c1: u32, r2: u32, c2: u32) -> Area {
-        Area { sheet, r1: r1.min(r2), c1: c1.min(c2), r2: r1.max(r2), c2: c1.max(c2) }
+        Area {
+            sheet,
+            r1: r1.min(r2),
+            c1: c1.min(c2),
+            r2: r1.max(r2),
+            c2: c1.max(c2),
+        }
     }
 
     pub fn cell(sheet: SheetId, row: u32, col: u32) -> Area {
-        Area { sheet, r1: row, c1: col, r2: row, c2: col }
+        Area {
+            sheet,
+            r1: row,
+            c1: col,
+            r2: row,
+            c2: col,
+        }
     }
 
     pub fn rows(&self) -> u32 {

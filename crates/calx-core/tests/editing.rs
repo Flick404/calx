@@ -32,7 +32,13 @@ fn column(wb: &Workbook, col: u32, rows: std::ops::RangeInclusive<u32>) -> Vec<S
 
 #[test]
 fn pasting_a_formula_moves_its_relative_references() {
-    let mut wb = build(&[("A1", "1"), ("A2", "2"), ("B1", "=A1*2"), ("C1", "=$A$1+A1"), ("D1", "=A$1+$A1")]);
+    let mut wb = build(&[
+        ("A1", "1"),
+        ("A2", "2"),
+        ("B1", "=A1*2"),
+        ("C1", "=$A$1+A1"),
+        ("D1", "=A$1+$A1"),
+    ]);
     let clip = wb.copy(0, (0, 1, 0, 3)); // B1:D1
     wb.paste(0, (1, 1, 1, 1), &clip, Paste::All, true); // to B2
     wb.recalc();
@@ -105,18 +111,37 @@ fn filling_down_continues_sequences() {
     wb.fill(0, (0, 0, 1, 8), (0, 0, 5, 8));
     wb.recalc();
     assert_eq!(column(&wb, 0, 0..=5), ["1", "2", "3", "4", "5", "6"]);
-    assert_eq!(column(&wb, 1, 0..=5), ["10", "7.5", "5", "2.5", "0", "-2.5"]);
-    assert_eq!(column(&wb, 8, 0..=5), ["Q01", "Q03", "Q05", "Q07", "Q09", "Q11"]);
+    assert_eq!(
+        column(&wb, 1, 0..=5),
+        ["10", "7.5", "5", "2.5", "0", "-2.5"]
+    );
+    assert_eq!(
+        column(&wb, 8, 0..=5),
+        ["Q01", "Q03", "Q05", "Q07", "Q09", "Q11"]
+    );
     // The two-row source in column H is a formula above a blank, and the pair repeats.
     assert_eq!(formula(&wb, "H5"), "=A5*2");
     assert_eq!(value(&wb, "H5"), Value::Number(10.0));
     assert_eq!(value(&wb, "H6"), Value::Empty);
     // Single source cells.
-    let mut wb = build(&[("C1", "Item 1"), ("D1", "Mon"), ("E1", "January"), ("F1", "x"), ("G1", "5"), ("H1", "NOV")]);
+    let mut wb = build(&[
+        ("C1", "Item 1"),
+        ("D1", "Mon"),
+        ("E1", "January"),
+        ("F1", "x"),
+        ("G1", "5"),
+        ("H1", "NOV"),
+    ]);
     wb.fill(0, (0, 2, 0, 7), (0, 2, 3, 7));
-    assert_eq!(column(&wb, 2, 0..=3), ["Item 1", "Item 2", "Item 3", "Item 4"]);
+    assert_eq!(
+        column(&wb, 2, 0..=3),
+        ["Item 1", "Item 2", "Item 3", "Item 4"]
+    );
     assert_eq!(column(&wb, 3, 0..=3), ["Mon", "Tue", "Wed", "Thu"]);
-    assert_eq!(column(&wb, 4, 0..=3), ["January", "February", "March", "April"]);
+    assert_eq!(
+        column(&wb, 4, 0..=3),
+        ["January", "February", "March", "April"]
+    );
     assert_eq!(column(&wb, 5, 0..=3), ["x", "x", "x", "x"]);
     assert_eq!(column(&wb, 6, 0..=3), ["5", "5", "5", "5"]);
     assert_eq!(column(&wb, 7, 0..=3), ["NOV", "DEC", "JAN", "FEB"]);
@@ -127,7 +152,9 @@ fn filling_dates_right_and_up() {
     let mut wb = build(&[("A1", "2024-02-27"), ("C5", "10"), ("C6", "20")]);
     wb.fill(0, (0, 0, 0, 0), (0, 0, 0, 3));
     assert_eq!(
-        (0..=3).map(|c| wb.display_text(0, 0, c)).collect::<Vec<_>>(),
+        (0..=3)
+            .map(|c| wb.display_text(0, 0, c))
+            .collect::<Vec<_>>(),
         ["2024-02-27", "2024-02-28", "2024-02-29", "2024-03-01"]
     );
     // Dragging upwards runs the sequence backwards.
@@ -152,8 +179,16 @@ fn sorting_rows() {
     ]);
     wb.sort_rows(0, (0, 0, 3, 2), 1, true);
     wb.recalc();
-    assert_eq!(column(&wb, 0, 0..=3), ["apple", "fig", "pear", "kiwi"], "blank key goes last");
-    assert_eq!(column(&wb, 2, 0..=3), ["2", "4", "6", "0"], "formulas follow their rows");
+    assert_eq!(
+        column(&wb, 0, 0..=3),
+        ["apple", "fig", "pear", "kiwi"],
+        "blank key goes last"
+    );
+    assert_eq!(
+        column(&wb, 2, 0..=3),
+        ["2", "4", "6", "0"],
+        "formulas follow their rows"
+    );
     assert_eq!(formula(&wb, "C1"), "=B1*2");
     wb.sort_rows(0, (0, 0, 3, 2), 0, false);
     wb.recalc();
@@ -165,9 +200,22 @@ fn sorting_rows() {
 
 #[test]
 fn clipboard_text() {
-    let mut wb = build(&[("A1", "1"), ("B1", "two"), ("A2", "=A1+1"), ("B2", "say \"hi\"")]);
-    assert_eq!(wb.to_tsv(0, (0, 0, 1, 1)), "1\ttwo\n2\t\"say \"\"hi\"\"\"\n");
-    let written = wb.paste_text(0, 5, 0, "10\t=A6*2\ttext\r\n2024-01-15\t\"multi\nline\"\t50%\r\n");
+    let mut wb = build(&[
+        ("A1", "1"),
+        ("B1", "two"),
+        ("A2", "=A1+1"),
+        ("B2", "say \"hi\""),
+    ]);
+    assert_eq!(
+        wb.to_tsv(0, (0, 0, 1, 1)),
+        "1\ttwo\n2\t\"say \"\"hi\"\"\"\n"
+    );
+    let written = wb.paste_text(
+        0,
+        5,
+        0,
+        "10\t=A6*2\ttext\r\n2024-01-15\t\"multi\nline\"\t50%\r\n",
+    );
     wb.recalc();
     assert_eq!(written, (5, 0, 6, 2));
     assert_eq!(value(&wb, "A6"), Value::Number(10.0));

@@ -23,8 +23,15 @@ pub const MONTH_NAMES: [&str; 12] = [
     "December",
 ];
 
-pub const DAY_NAMES: [&str; 7] =
-    ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+pub const DAY_NAMES: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
 
 pub fn is_leap_year(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
@@ -84,7 +91,11 @@ pub fn ymd_to_serial(y: i64, m: i64, d: i64) -> Option<f64> {
     // The first of a month is unambiguous. 1900-03-01 is day -25508 since
     // 1970; earlier dates sit one lower because of the phantom leap day.
     let first = days_from_civil(y, m, 1);
-    let first = if first >= -25_508 { first + EPOCH_OFFSET } else { first + EPOCH_OFFSET - 1 };
+    let first = if first >= -25_508 {
+        first + EPOCH_OFFSET
+    } else {
+        first + EPOCH_OFFSET - 1
+    };
     // Adding the day in serial space makes `1900-02-29` serial 60.
     let serial = first.checked_add(d - 1)?;
     if serial < 0 || serial as f64 > MAX_SERIAL {
@@ -106,7 +117,11 @@ pub fn serial_to_ymd(serial: f64) -> Option<(i32, u32, u32)> {
     if day == 0 {
         return Some((1900, 1, 0));
     }
-    let days = if day > 60 { day - EPOCH_OFFSET } else { day - EPOCH_OFFSET + 1 };
+    let days = if day > 60 {
+        day - EPOCH_OFFSET
+    } else {
+        day - EPOCH_OFFSET + 1
+    };
     let (y, m, d) = civil_from_days(days);
     Some((y as i32, m, d))
 }
@@ -169,9 +184,22 @@ mod tests {
 
     #[test]
     fn serial_round_trip() {
-        for serial in [1.0, 59.0, 61.0, 366.0, 25_569.0, 36_526.0, 45_351.0, 2_958_465.0] {
+        for serial in [
+            1.0,
+            59.0,
+            61.0,
+            366.0,
+            25_569.0,
+            36_526.0,
+            45_351.0,
+            2_958_465.0,
+        ] {
             let (y, m, d) = serial_to_ymd(serial).unwrap();
-            assert_eq!(ymd_to_serial(y as i64, m as i64, d as i64), Some(serial), "{serial}");
+            assert_eq!(
+                ymd_to_serial(y as i64, m as i64, d as i64),
+                Some(serial),
+                "{serial}"
+            );
         }
         assert_eq!(serial_to_ymd(60.0), Some((1900, 2, 29)));
         assert_eq!(serial_to_ymd(45_351.75), Some((2024, 2, 29)));

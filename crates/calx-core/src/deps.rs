@@ -30,7 +30,10 @@ impl Deps {
         if area.cell_count() <= SMALL_AREA {
             for r in area.r1..=area.r2 {
                 for c in area.c1..=area.c2 {
-                    self.cells.entry((area.sheet, r, c)).or_default().push(dependent);
+                    self.cells
+                        .entry((area.sheet, r, c))
+                        .or_default()
+                        .push(dependent);
                 }
             }
         } else {

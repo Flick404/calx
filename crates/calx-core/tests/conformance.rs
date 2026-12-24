@@ -46,7 +46,10 @@ fn evaluate_corpus() -> Vec<(String, Value)> {
         }
     }
     wb.recalc();
-    formulas.into_iter().map(|(r, src)| (src, wb.value(0, r, 0).clone())).collect()
+    formulas
+        .into_iter()
+        .map(|(r, src)| (src, wb.value(0, r, 0).clone()))
+        .collect()
 }
 
 fn agrees(calx: &Value, kind: &str, expected: &str) -> bool {
@@ -86,7 +89,11 @@ fn calx_matches_the_reference_program() {
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .map(|l| {
             let mut parts = l.splitn(3, '\t');
-            (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""))
+            (
+                parts.next().unwrap_or(""),
+                parts.next().unwrap_or(""),
+                parts.next().unwrap_or(""),
+            )
         })
         .collect();
     let results = evaluate_corpus();
@@ -100,7 +107,10 @@ fn calx_matches_the_reference_program() {
     let mut failures: Vec<String> = Vec::new();
     let mut stale: Vec<&str> = Vec::new();
     for ((src, value), (ref_src, kind, expected)) in results.iter().zip(&reference) {
-        assert_eq!(src, ref_src, "the corpus and the recorded results are out of step");
+        assert_eq!(
+            src, ref_src,
+            "the corpus and the recorded results are out of step"
+        );
         if *kind == "x" {
             continue; // the reference program would not accept this formula
         }
@@ -109,7 +119,10 @@ fn calx_matches_the_reference_program() {
         match (same, known.get(src.as_str())) {
             (true, None) | (false, Some(_)) => {}
             (true, Some(_)) => stale.push(ref_src),
-            (false, None) => failures.push(format!("{src}\n    calx: {}\n    reference: {expected} ({kind})", show(value))),
+            (false, None) => failures.push(format!(
+                "{src}\n    calx: {}\n    reference: {expected} ({kind})",
+                show(value)
+            )),
         }
     }
     assert!(
@@ -118,7 +131,16 @@ fn calx_matches_the_reference_program() {
         failures.len(),
         failures.join("\n")
     );
-    assert!(stale.is_empty(), "these are listed as known differences but now agree: {stale:?}");
-    assert!(checked > 1000, "expected the full corpus, checked only {checked}");
-    println!("{checked} formulas checked, {} known differences", known.len());
+    assert!(
+        stale.is_empty(),
+        "these are listed as known differences but now agree: {stale:?}"
+    );
+    assert!(
+        checked > 1000,
+        "expected the full corpus, checked only {checked}"
+    );
+    println!(
+        "{checked} formulas checked, {} known differences",
+        known.len()
+    );
 }

@@ -46,7 +46,10 @@ impl Grid {
         match self {
             Grid::Arr(a) => a.rows(),
             Grid::Area(a) => {
-                let stored = c.wb.sheet_by_id(a.sheet).map(|s| s.stored_rows()).unwrap_or(0);
+                let stored =
+                    c.wb.sheet_by_id(a.sheet)
+                        .map(|s| s.stored_rows())
+                        .unwrap_or(0);
                 if a.r1 >= stored {
                     0
                 } else {
@@ -64,7 +67,10 @@ impl Grid {
                 if a.cols() <= 64 {
                     return a.cols() as usize;
                 }
-                let stored = c.wb.sheet_by_id(a.sheet).map(|s| s.stored_cols()).unwrap_or(0);
+                let stored =
+                    c.wb.sheet_by_id(a.sheet)
+                        .map(|s| s.stored_cols())
+                        .unwrap_or(0);
                 if a.c1 >= stored {
                     0
                 } else {
@@ -100,10 +106,5 @@ impl Grid {
             Grid::Area(a) => Some(*a),
             Grid::Arr(_) => None,
         }
-    }
-
-    /// True when the grid is a single row or a single column.
-    pub fn is_vector(&self) -> bool {
-        self.rows() == 1 || self.cols() == 1
     }
 }

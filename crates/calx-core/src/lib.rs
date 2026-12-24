@@ -38,7 +38,10 @@ pub mod util;
 pub mod value;
 pub mod workbook;
 
-pub use addr::{area_name, cell_name, col_index, col_name, parse_area, parse_cell, Area, SheetId, MAX_COLS, MAX_ROWS};
+pub use addr::{
+    area_name, cell_name, col_index, col_name, parse_area, parse_cell, Area, SheetId, MAX_COLS,
+    MAX_ROWS,
+};
 pub use ast::Expr;
 pub use deps::CellKey;
 pub use edit::{Clip, Paste};

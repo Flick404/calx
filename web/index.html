@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Calx: a spreadsheet written in Rust</title>
+    <meta name="description" content="Calx is a spreadsheet written in Rust. This page runs the whole app in your browser: nothing is uploaded." />
+    <meta name="theme-color" content="#F5F2EB" />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #f5f2eb;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        color: #27231d;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        outline: none;
+      }
+      #loading {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        text-align: center;
+        pointer-events: none;
+      }
+      #loading strong {
+        display: block;
+        font-size: 28px;
+        color: #b44f26;
+        letter-spacing: 0.02em;
+      }
+      #loading span {
+        display: block;
+        margin-top: 6px;
+        color: #8a8375;
+        font-size: 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="calx"></canvas>
+    <div id="loading">
+      <div>
+        <strong>Calx</strong>
+        <span>Loading the spreadsheet…</span>
+      </div>
+    </div>
+    <noscript>Calx runs in your browser and needs JavaScript and WebAssembly.</noscript>
+    <script type="module">
+      import init from "./pkg/calx.js";
+      init().catch((error) => {
+        const loading = document.getElementById("loading");
+        if (loading) loading.textContent = "Calx could not start: " + error;
+      });
+    </script>
+  </body>
+</html>

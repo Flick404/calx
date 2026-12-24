@@ -290,7 +290,12 @@ impl<'a> EvalCtx<'a> {
                 continue;
             }
             let last_col = (a.c2 as usize).min(line.len() - 1);
-            for (c, cell) in line.iter().enumerate().take(last_col + 1).skip(a.c1 as usize) {
+            for (c, cell) in line
+                .iter()
+                .enumerate()
+                .take(last_col + 1)
+                .skip(a.c1 as usize)
+            {
                 if cell.flags & (DIRTY | GHOST) != 0 {
                     self.note(s, a.sheet, r as u32, c as u32, cell.flags);
                 }
@@ -311,8 +316,16 @@ impl<'a> EvalCtx<'a> {
             Some(s) => (s.stored_rows(), s.stored_cols()),
             None => (0, 0),
         };
-        let rows = if a.r1 >= sr { 1 } else { a.r2.min(sr - 1) - a.r1 + 1 };
-        let cols = if a.c1 >= sc { 1 } else { a.c2.min(sc - 1) - a.c1 + 1 };
+        let rows = if a.r1 >= sr {
+            1
+        } else {
+            a.r2.min(sr - 1) - a.r1 + 1
+        };
+        let cols = if a.c1 >= sc {
+            1
+        } else {
+            a.c2.min(sc - 1) - a.c1 + 1
+        };
         (rows.max(1) as usize, cols.max(1) as usize)
     }
 
@@ -320,8 +333,14 @@ impl<'a> EvalCtx<'a> {
     pub fn area_array(&self, a: &Area) -> Array {
         let (rows, cols) = self.array_dims(a);
         let mut arr = Array::filled(rows, cols, Value::Empty);
-        let cut = Area { r2: a.r1 + rows as u32 - 1, c2: a.c1 + cols as u32 - 1, ..*a };
-        self.visit_area(&cut, &mut |r, c, v| arr.set(r as usize, c as usize, v.clone()));
+        let cut = Area {
+            r2: a.r1 + rows as u32 - 1,
+            c2: a.c1 + cols as u32 - 1,
+            ..*a
+        };
+        self.visit_area(&cut, &mut |r, c, v| {
+            arr.set(r as usize, c as usize, v.clone())
+        });
         arr
     }
 
@@ -542,13 +561,15 @@ impl<'a> EvalCtx<'a> {
             Expr::Binary(BinOp::Range, a, b) => {
                 let (l, r) = (self.eval(a), self.eval(b));
                 match (l, r) {
-                    (Operand::Ref(x), Operand::Ref(y)) if x.sheet == y.sheet => Operand::Ref(Area {
-                        sheet: x.sheet,
-                        r1: x.r1.min(y.r1),
-                        c1: x.c1.min(y.c1),
-                        r2: x.r2.max(y.r2),
-                        c2: x.c2.max(y.c2),
-                    }),
+                    (Operand::Ref(x), Operand::Ref(y)) if x.sheet == y.sheet => {
+                        Operand::Ref(Area {
+                            sheet: x.sheet,
+                            r1: x.r1.min(y.r1),
+                            c1: x.c1.min(y.c1),
+                            r2: x.r2.max(y.r2),
+                            c2: x.c2.max(y.c2),
+                        })
+                    }
                     (Operand::Val(Value::Error(e)), _) | (_, Operand::Val(Value::Error(e))) => {
                         return Err(e)
                     }
@@ -655,6 +676,7 @@ impl<'a> EvalCtx<'a> {
             self.depth -= 1;
             return Err(ErrorKind::Calc);
         }
+        let array_before = self.array_used.get();
         let result = match spec.imp {
             Impl::Lazy(f) => f(self, args),
             Impl::Eager(f) => {
@@ -694,6 +716,9 @@ impl<'a> EvalCtx<'a> {
             }
         };
         self.depth -= 1;
+        if spec.flags & crate::functions::ARRAY_NATIVE != 0 {
+            self.array_used.set(array_before);
+        }
         result
     }
 
@@ -732,7 +757,9 @@ impl<'a> EvalCtx<'a> {
                 out.push(v);
             }
         }
-        Ok(Operand::Val(Value::Array(Arc::new(Array::new(rows, cols, out)))))
+        Ok(Operand::Val(Value::Array(Arc::new(Array::new(
+            rows, cols, out,
+        )))))
     }
 
     /// Turns the result of a whole formula into what the cell will hold:
@@ -871,7 +898,8 @@ pub fn power(x: f64, y: f64) -> Result<f64, ErrorKind> {
     }
     let r = if x < 0.0 && y.fract() != 0.0 {
         let root = (1.0 / y).round();
-        let is_odd_root = (1.0 / y - root).abs() < 1e-9 * root.abs().max(1.0) && (root % 2.0).abs() == 1.0;
+        let is_odd_root =
+            (1.0 / y - root).abs() < 1e-9 * root.abs().max(1.0) && (root % 2.0).abs() == 1.0;
         if !is_odd_root {
             return Err(ErrorKind::Num);
         }

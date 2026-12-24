@@ -59,7 +59,10 @@ fn main() -> ExitCode {
 }
 
 /// Splits arguments into positional ones and `--flag [value]` options.
-fn split_args<'a>(args: &'a [String], with_value: &[&str]) -> (Vec<&'a str>, BTreeMap<&'a str, &'a str>) {
+fn split_args<'a>(
+    args: &'a [String],
+    with_value: &[&str],
+) -> (Vec<&'a str>, BTreeMap<&'a str, &'a str>) {
     let mut positional = Vec::new();
     let mut options = BTreeMap::new();
     let mut i = 0;
@@ -89,7 +92,13 @@ fn show_value(v: &Value) -> String {
         Value::Array(a) => {
             let mut rows = Vec::new();
             for r in 0..a.rows() {
-                rows.push(a.row(r).iter().map(show_value).collect::<Vec<_>>().join(", "));
+                rows.push(
+                    a.row(r)
+                        .iter()
+                        .map(show_value)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
             }
             format!("{{{}}}", rows.join("; "))
         }
@@ -148,7 +157,8 @@ fn show(args: &[String]) -> Result<(), String> {
     let formulas = opts.contains_key("--formulas");
     let cell_text = |r: u32, c: u32| {
         let text = if formulas {
-            wb.formula_text(si, r, c).unwrap_or_else(|| wb.display_text(si, r, c))
+            wb.formula_text(si, r, c)
+                .unwrap_or_else(|| wb.display_text(si, r, c))
         } else {
             wb.display_text(si, r, c)
         };
@@ -160,7 +170,13 @@ fn show(args: &[String]) -> Result<(), String> {
         }
     };
     let widths: Vec<usize> = (c1..=c2)
-        .map(|c| (r1..=r2).map(|r| cell_text(r, c).chars().count()).max().unwrap_or(0).max(col_name(c).len()))
+        .map(|c| {
+            (r1..=r2)
+                .map(|r| cell_text(r, c).chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(col_name(c).len())
+        })
         .collect();
     let gutter = (r2 + 1).to_string().len();
     println!("{} ({} × {} used)", sheet.name(), rows, cols);
@@ -189,7 +205,11 @@ fn show(args: &[String]) -> Result<(), String> {
 }
 
 fn extension(path: &str) -> String {
-    Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 fn convert(args: &[String]) -> Result<(), String> {
@@ -203,11 +223,23 @@ fn convert(args: &[String]) -> Result<(), String> {
     match extension(output).as_str() {
         "csv" | "tsv" | "txt" => {
             let si = pick_sheet(wb, opts.get("--sheet"))?;
-            let delimiter = if extension(output) == "tsv" { Some(b'\t') } else { Some(b',') };
-            let text = calx_io::write_csv(wb, si, &CsvOptions { delimiter, formulas: false });
+            let delimiter = if extension(output) == "tsv" {
+                Some(b'\t')
+            } else {
+                Some(b',')
+            };
+            let text = calx_io::write_csv(
+                wb,
+                si,
+                &CsvOptions {
+                    delimiter,
+                    formulas: false,
+                },
+            );
             std::fs::write(output, text).map_err(|e| format!("cannot write {output}: {e}"))?;
         }
-        _ => calx_io::save(wb, Path::new(output)).map_err(|e| format!("cannot write {output}: {e}"))?,
+        _ => calx_io::save(wb, Path::new(output))
+            .map_err(|e| format!("cannot write {output}: {e}"))?,
     }
     println!("wrote {output}");
     Ok(())
@@ -216,7 +248,11 @@ fn convert(args: &[String]) -> Result<(), String> {
 fn recalc(args: &[String]) -> Result<(), String> {
     let (pos, opts) = split_args(args, &["-o", "--output"]);
     let input = pos.first().ok_or("recalc needs a file")?;
-    let output = opts.get("-o").or(opts.get("--output")).copied().unwrap_or(input);
+    let output = opts
+        .get("-o")
+        .or(opts.get("--output"))
+        .copied()
+        .unwrap_or(input);
     let started = Instant::now();
     let mut loaded = open(input)?;
     let opened = started.elapsed();
@@ -229,7 +265,8 @@ fn recalc(args: &[String]) -> Result<(), String> {
         stats.dirty,
         started.elapsed().as_secs_f64() * 1e3
     );
-    calx_io::save(&loaded.workbook, Path::new(output)).map_err(|e| format!("cannot write {output}: {e}"))?;
+    calx_io::save(&loaded.workbook, Path::new(output))
+        .map_err(|e| format!("cannot write {output}: {e}"))?;
     println!("wrote {output}");
     Ok(())
 }
@@ -283,7 +320,8 @@ fn verify(args: &[String]) -> Result<(), String> {
             "  {}!{}  {}\n      calx: {}   file: {}",
             wb.sheet(cached.sheet).name(),
             cell_name(cached.row, cached.col),
-            wb.formula_text(cached.sheet, cached.row, cached.col).unwrap_or_default(),
+            wb.formula_text(cached.sheet, cached.row, cached.col)
+                .unwrap_or_default(),
             show_value(ours),
             show_value(&cached.value)
         ));
@@ -300,7 +338,11 @@ fn verify(args: &[String]) -> Result<(), String> {
         let names: Vec<String> = unknown.iter().map(|(n, k)| format!("{n} ×{k}")).collect();
         println!("  functions Calx does not implement: {}", names.join(", "));
     }
-    let limit = if opts.contains_key("--all") { usize::MAX } else { 25 };
+    let limit = if opts.contains_key("--all") {
+        usize::MAX
+    } else {
+        25
+    };
     for line in differ.iter().take(limit) {
         println!("{line}");
     }
@@ -366,16 +408,32 @@ fn bench(args: &[String]) -> Result<(), String> {
         let n = r + 1;
         wb.set_value(0, r, 0, Value::Number((r % 97) as f64 + 1.0));
         wb.set_value(0, r, 1, Value::Number((r % 13) as f64 * 1.5));
-        wb.set_value(0, r, 2, Value::text(["north", "south", "east", "west"][(r % 4) as usize]));
-        wb.set_formula(0, r, 3, &format!("A{n}*B{n}")).map_err(|e| e.to_string())?;
-        wb.set_formula(0, r, 4, &format!("IF(D{n}>100,D{n}*0.9,D{n})")).map_err(|e| e.to_string())?;
-        wb.set_formula(0, r, 5, &format!("ROUND(E{n}/A{n},2)&\" \"&C{n}")).map_err(|e| e.to_string())?;
-        let above = if r == 0 { "0".to_string() } else { format!("G{r}") };
-        wb.set_formula(0, r, 6, &format!("{above}+E{n}")).map_err(|e| e.to_string())?;
+        wb.set_value(
+            0,
+            r,
+            2,
+            Value::text(["north", "south", "east", "west"][(r % 4) as usize]),
+        );
+        wb.set_formula(0, r, 3, &format!("A{n}*B{n}"))
+            .map_err(|e| e.to_string())?;
+        wb.set_formula(0, r, 4, &format!("IF(D{n}>100,D{n}*0.9,D{n})"))
+            .map_err(|e| e.to_string())?;
+        wb.set_formula(0, r, 5, &format!("ROUND(E{n}/A{n},2)&\" \"&C{n}"))
+            .map_err(|e| e.to_string())?;
+        let above = if r == 0 {
+            "0".to_string()
+        } else {
+            format!("G{r}")
+        };
+        wb.set_formula(0, r, 6, &format!("{above}+E{n}"))
+            .map_err(|e| e.to_string())?;
     }
-    wb.set_formula(0, 0, 8, &format!("SUM(E1:E{rows})")).map_err(|e| e.to_string())?;
-    wb.set_formula(0, 1, 8, &format!("SUMIF(C1:C{rows},\"north\",E1:E{rows})")).map_err(|e| e.to_string())?;
-    wb.set_formula(0, 2, 8, &format!("AVERAGE(D1:D{rows})")).map_err(|e| e.to_string())?;
+    wb.set_formula(0, 0, 8, &format!("SUM(E1:E{rows})"))
+        .map_err(|e| e.to_string())?;
+    wb.set_formula(0, 1, 8, &format!("SUMIF(C1:C{rows},\"north\",E1:E{rows})"))
+        .map_err(|e| e.to_string())?;
+    wb.set_formula(0, 2, 8, &format!("AVERAGE(D1:D{rows})"))
+        .map_err(|e| e.to_string())?;
     let built = started.elapsed();
     let formulas = rows as usize * 4 + 3;
 
@@ -407,10 +465,24 @@ fn bench(args: &[String]) -> Result<(), String> {
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
     println!("{rows} rows, {formulas} formulas");
     println!("  build the sheet            {:>9.1} ms", ms(built));
-    println!("  full recalculation         {:>9.1} ms   ({:.1} million formulas per second)", ms(full), formulas as f64 / full.as_secs_f64() / 1e6);
-    println!("  edit near the top          {:>9.1} ms   ({dirty_top} formulas recalculated)", ms(edit_top));
-    println!("  edit near the bottom       {:>9.3} ms   ({dirty_bottom} formulas recalculated)", ms(edit_bottom));
-    println!("  write .xlsx                {:>9.1} ms   ({:.1} MB)", ms(saved), bytes.len() as f64 / 1e6);
+    println!(
+        "  full recalculation         {:>9.1} ms   ({:.1} million formulas per second)",
+        ms(full),
+        formulas as f64 / full.as_secs_f64() / 1e6
+    );
+    println!(
+        "  edit near the top          {:>9.1} ms   ({dirty_top} formulas recalculated)",
+        ms(edit_top)
+    );
+    println!(
+        "  edit near the bottom       {:>9.3} ms   ({dirty_bottom} formulas recalculated)",
+        ms(edit_bottom)
+    );
+    println!(
+        "  write .xlsx                {:>9.1} ms   ({:.1} MB)",
+        ms(saved),
+        bytes.len() as f64 / 1e6
+    );
     println!("  read .xlsx and recalculate {:>9.1} ms", ms(loaded));
     let _ = reloaded;
     Ok(())

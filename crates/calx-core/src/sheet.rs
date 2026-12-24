@@ -120,12 +120,16 @@ impl Sheet {
 
     #[inline]
     pub fn cell(&self, row: u32, col: u32) -> Option<&Cell> {
-        self.rows.get(row as usize).and_then(|r| r.get(col as usize))
+        self.rows
+            .get(row as usize)
+            .and_then(|r| r.get(col as usize))
     }
 
     #[inline]
     pub(crate) fn cell_mut(&mut self, row: u32, col: u32) -> Option<&mut Cell> {
-        self.rows.get_mut(row as usize).and_then(|r| r.get_mut(col as usize))
+        self.rows
+            .get_mut(row as usize)
+            .and_then(|r| r.get_mut(col as usize))
     }
 
     pub(crate) fn cell_or_create(&mut self, row: u32, col: u32) -> &mut Cell {
@@ -160,7 +164,10 @@ impl Sheet {
         let mut rows = 0u32;
         let mut cols = 0u32;
         for (r, line) in self.rows.iter().enumerate() {
-            if let Some(c) = line.iter().rposition(|c| !c.value.is_empty() || c.formula.is_some()) {
+            if let Some(c) = line
+                .iter()
+                .rposition(|c| !c.value.is_empty() || c.formula.is_some())
+            {
                 rows = r as u32 + 1;
                 cols = cols.max(c as u32 + 1);
             }
@@ -205,11 +212,17 @@ impl Sheet {
     }
 
     pub fn col_width(&self, col: u32) -> f32 {
-        self.col_widths.get(&col).copied().unwrap_or(DEFAULT_COL_WIDTH)
+        self.col_widths
+            .get(&col)
+            .copied()
+            .unwrap_or(DEFAULT_COL_WIDTH)
     }
 
     pub fn row_height(&self, row: u32) -> f32 {
-        self.row_heights.get(&row).copied().unwrap_or(DEFAULT_ROW_HEIGHT)
+        self.row_heights
+            .get(&row)
+            .copied()
+            .unwrap_or(DEFAULT_ROW_HEIGHT)
     }
 
     /// The merged block that covers a cell, if any.

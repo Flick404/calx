@@ -66,7 +66,10 @@ pub struct Border {
 
 impl Border {
     pub fn thin() -> Border {
-        Border { kind: BorderKind::Thin, color: None }
+        Border {
+            kind: BorderKind::Thin,
+            color: None,
+        }
     }
 
     pub fn is_none(&self) -> bool {
@@ -88,7 +91,12 @@ impl Borders {
     }
 
     pub fn all(b: Border) -> Borders {
-        Borders { top: b, bottom: b, left: b, right: b }
+        Borders {
+            top: b,
+            bottom: b,
+            left: b,
+            right: b,
+        }
     }
 }
 
@@ -156,7 +164,10 @@ pub struct StylePool {
 
 impl Default for StylePool {
     fn default() -> StylePool {
-        let mut pool = StylePool { styles: Vec::new(), index: HashMap::new() };
+        let mut pool = StylePool {
+            styles: Vec::new(),
+            index: HashMap::new(),
+        };
         pool.intern(Style::default());
         pool
     }
@@ -206,7 +217,10 @@ mod tests {
     #[test]
     fn pool_interns() {
         let mut pool = StylePool::default();
-        let bold = Style { bold: true, ..Style::default() };
+        let bold = Style {
+            bold: true,
+            ..Style::default()
+        };
         let a = pool.intern(bold.clone());
         let b = pool.intern(bold);
         assert_eq!(a, b);

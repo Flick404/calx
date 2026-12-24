@@ -220,16 +220,28 @@ pub struct Array {
 impl Array {
     /// Builds an array from row-major data. `data.len()` must equal `rows * cols`.
     pub fn new(rows: usize, cols: usize, data: Vec<Value>) -> Array {
-        assert_eq!(data.len(), rows * cols, "array data does not match its shape");
+        assert_eq!(
+            data.len(),
+            rows * cols,
+            "array data does not match its shape"
+        );
         Array { rows, cols, data }
     }
 
     pub fn filled(rows: usize, cols: usize, v: Value) -> Array {
-        Array { rows, cols, data: vec![v; rows * cols] }
+        Array {
+            rows,
+            cols,
+            data: vec![v; rows * cols],
+        }
     }
 
     pub fn single(v: Value) -> Array {
-        Array { rows: 1, cols: 1, data: vec![v] }
+        Array {
+            rows: 1,
+            cols: 1,
+            data: vec![v],
+        }
     }
 
     /// Builds an array from rows; short rows are padded with `#N/A`.
@@ -241,17 +253,29 @@ impl Array {
             r.resize(cols, Value::Error(ErrorKind::NA));
             data.extend(r);
         }
-        Array { rows: n, cols, data }
+        Array {
+            rows: n,
+            cols,
+            data,
+        }
     }
 
     /// A single column holding `values`.
     pub fn column(values: Vec<Value>) -> Array {
-        Array { rows: values.len(), cols: 1, data: values }
+        Array {
+            rows: values.len(),
+            cols: 1,
+            data: values,
+        }
     }
 
     /// A single row holding `values`.
     pub fn row_of(values: Vec<Value>) -> Array {
-        Array { rows: 1, cols: values.len(), data: values }
+        Array {
+            rows: 1,
+            cols: values.len(),
+            data: values,
+        }
     }
 
     pub fn rows(&self) -> usize {
@@ -297,6 +321,10 @@ impl Array {
                 data.push(self.get(r, c).clone());
             }
         }
-        Array { rows: self.cols, cols: self.rows, data }
+        Array {
+            rows: self.cols,
+            cols: self.rows,
+            data,
+        }
     }
 }

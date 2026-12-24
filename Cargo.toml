@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/calx-core", "crates/calx-io", "crates/calx-cli"]
+members = ["crates/calx-core", "crates/calx-io", "crates/calx-cli", "crates/calx-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,6 +24,7 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+strip = "debuginfo"
 
 [profile.dev.package."*"]
 opt-level = 2

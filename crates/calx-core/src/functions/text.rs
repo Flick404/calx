@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use super::criteria::{has_wildcards, wildcard_match};
-use super::{boolean, func, num, text, val, EvalCtx, FnResult, FuncSpec, Operand, ALL, NONE, VAR, XLFN};
+use super::{
+    boolean, func, num, text, val, EvalCtx, FnResult, FuncSpec, Operand, ALL, NONE, VAR, XLFN,
+};
 use crate::eval::to_text;
 use crate::input::text_to_number;
 use crate::numfmt::{format_number, format_value, round_half_away};
@@ -93,7 +95,12 @@ fn mid(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     if start < 1.0 {
         return Err(ErrorKind::Value);
     }
-    text(s.chars().skip(start as usize - 1).take(n).collect::<String>())
+    text(
+        s.chars()
+            .skip(start as usize - 1)
+            .take(n)
+            .collect::<String>(),
+    )
 }
 
 fn len(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -136,7 +143,11 @@ fn trim(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 
 fn clean(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let s = c.text(&a[0])?;
-    text(s.chars().filter(|ch| (*ch as u32) >= 32).collect::<String>())
+    text(
+        s.chars()
+            .filter(|ch| (*ch as u32) >= 32)
+            .collect::<String>(),
+    )
 }
 
 fn substitute(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -329,13 +340,21 @@ fn char_fn(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     if !(1.0..=255.0).contains(&n) {
         return Err(ErrorKind::Value);
     }
-    text(char::from_u32(n as u32).map(String::from).unwrap_or_default())
+    text(
+        char::from_u32(n as u32)
+            .map(String::from)
+            .unwrap_or_default(),
+    )
 }
 
 fn code(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let s = c.text(&a[0])?;
     let ch = s.chars().next().ok_or(ErrorKind::Value)?;
-    num(if (ch as u32) < 256 { ch as u32 as f64 } else { 63.0 })
+    num(if (ch as u32) < 256 {
+        ch as u32 as f64
+    } else {
+        63.0
+    })
 }
 
 fn unichar(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -377,8 +396,16 @@ fn group_thousands(digits: &str) -> String {
 /// A number with a fixed count of decimals (negative counts round to tens, hundreds…).
 fn fixed_text(x: f64, decimals: i32, commas: bool) -> String {
     let rounded = round_half_away(x, decimals);
-    let body = format_number(rounded.abs(), &format!("0.{}", "0".repeat(decimals.max(0) as usize))).text;
-    let body = if decimals <= 0 { body.trim_end_matches('.').to_string() } else { body };
+    let body = format_number(
+        rounded.abs(),
+        &format!("0.{}", "0".repeat(decimals.max(0) as usize)),
+    )
+    .text;
+    let body = if decimals <= 0 {
+        body.trim_end_matches('.').to_string()
+    } else {
+        body
+    };
     let (int, frac) = match body.split_once('.') {
         Some((i, f)) => (i.to_string(), Some(f.to_string())),
         None => (body, None),
@@ -414,7 +441,11 @@ fn dollar(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     }
     let body = fixed_text(x.abs(), decimals as i32, true);
     let negative = round_half_away(x, decimals as i32) < 0.0;
-    text(if negative { format!("(${body})") } else { format!("${body}") })
+    text(if negative {
+        format!("(${body})")
+    } else {
+        format!("${body}")
+    })
 }
 
 /// Character offsets of every occurrence of `needle` in `hay`.
@@ -429,7 +460,11 @@ fn occurrences(hay: &str, needle: &str, ignore_case: bool) -> Vec<(usize, usize)
         (hay.to_string(), needle.to_string())
     };
     // Lower-casing can change byte lengths; fall back to the original text if it did.
-    let (h, n) = if h.len() == hay.len() { (h, n) } else { (hay.to_string(), needle.to_string()) };
+    let (h, n) = if h.len() == hay.len() {
+        (h, n)
+    } else {
+        (hay.to_string(), needle.to_string())
+    };
     let mut from = 0;
     while let Some(p) = h[from..].find(&n) {
         out.push((from + p, from + p + n.len()));
@@ -452,7 +487,11 @@ fn text_around(c: &EvalCtx, a: &[Operand], before: bool) -> FnResult {
         None => Err(ErrorKind::NA),
     };
     if delimiter.is_empty() {
-        return text(if before == (instance > 0.0) { String::new() } else { s.to_string() });
+        return text(if before == (instance > 0.0) {
+            String::new()
+        } else {
+            s.to_string()
+        });
     }
     let mut hits = occurrences(&s, &delimiter, ignore_case);
     if match_end {
@@ -467,8 +506,16 @@ fn text_around(c: &EvalCtx, a: &[Operand], before: bool) -> FnResult {
     if k > hits.len() {
         return fallback(c);
     }
-    let (start, end) = if instance > 0.0 { hits[k - 1] } else { hits[hits.len() - k] };
-    text(if before { s[..start].to_string() } else { s[end..].to_string() })
+    let (start, end) = if instance > 0.0 {
+        hits[k - 1]
+    } else {
+        hits[hits.len() - k]
+    };
+    text(if before {
+        s[..start].to_string()
+    } else {
+        s[end..].to_string()
+    })
 }
 
 fn textbefore(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -582,38 +629,378 @@ fn arraytotext(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 }
 
 pub(crate) static FUNCS: &[FuncSpec] = &[
-    func!("CONCATENATE", 1, VAR, NONE, 0, Text, concatenate, "CONCATENATE(text1, [text2], ...)", "Joins pieces of text into one."),
-    func!("CONCAT", 1, VAR, ALL, XLFN, Text, concat, "CONCAT(text1, [text2], ...)", "Joins text from values and whole ranges into one."),
-    func!("TEXTJOIN", 3, VAR, !0b11, XLFN, Text, textjoin, "TEXTJOIN(delimiter, ignore_empty, text1, [text2], ...)", "Joins text with a delimiter between the pieces."),
-    func!("LEFT", 1, 2, NONE, 0, Text, left, "LEFT(text, [count])", "Gives the first characters of a text."),
-    func!("RIGHT", 1, 2, NONE, 0, Text, right, "RIGHT(text, [count])", "Gives the last characters of a text."),
-    func!("MID", 3, 3, NONE, 0, Text, mid, "MID(text, start, count)", "Gives characters from the middle of a text."),
-    func!("LEN", 1, 1, NONE, 0, Text, len, "LEN(text)", "Counts the characters in a text."),
-    func!("LOWER", 1, 1, NONE, 0, Text, lower, "LOWER(text)", "Converts text to lower case."),
-    func!("UPPER", 1, 1, NONE, 0, Text, upper, "UPPER(text)", "Converts text to upper case."),
-    func!("PROPER", 1, 1, NONE, 0, Text, proper, "PROPER(text)", "Capitalises the first letter of every word."),
-    func!("TRIM", 1, 1, NONE, 0, Text, trim, "TRIM(text)", "Removes extra spaces, leaving single spaces between words."),
-    func!("CLEAN", 1, 1, NONE, 0, Text, clean, "CLEAN(text)", "Removes characters that cannot be printed."),
-    func!("SUBSTITUTE", 3, 4, NONE, 0, Text, substitute, "SUBSTITUTE(text, old_text, new_text, [instance])", "Replaces one piece of text with another."),
-    func!("REPLACE", 4, 4, NONE, 0, Text, replace, "REPLACE(old_text, start, count, new_text)", "Replaces characters at a position with new text."),
-    func!("FIND", 2, 3, NONE, 0, Text, find, "FIND(find_text, within_text, [start])", "Gives the position of one text inside another, matching case."),
-    func!("SEARCH", 2, 3, NONE, 0, Text, search, "SEARCH(find_text, within_text, [start])", "Gives the position of one text inside another, ignoring case and allowing wildcards."),
-    func!("REPT", 2, 2, NONE, 0, Text, rept, "REPT(text, times)", "Repeats text a number of times."),
-    func!("TEXT", 2, 2, NONE, 0, Text, text_fn, "TEXT(value, format)", "Formats a value as text using a number format code."),
-    func!("VALUE", 1, 1, NONE, 0, Text, value, "VALUE(text)", "Converts text that looks like a number into a number."),
-    func!("NUMBERVALUE", 1, 3, NONE, XLFN, Text, numbervalue, "NUMBERVALUE(text, [decimal_separator], [group_separator])", "Converts text to a number using the separators you name."),
-    func!("EXACT", 2, 2, NONE, 0, Text, exact, "EXACT(text1, text2)", "Checks whether two texts are identical, including case."),
-    func!("CHAR", 1, 1, NONE, 0, Text, char_fn, "CHAR(number)", "Gives the character with a code from 1 to 255."),
-    func!("CODE", 1, 1, NONE, 0, Text, code, "CODE(text)", "Gives the code of the first character of a text."),
-    func!("UNICHAR", 1, 1, NONE, XLFN, Text, unichar, "UNICHAR(number)", "Gives the character for a Unicode code point."),
-    func!("UNICODE", 1, 1, NONE, XLFN, Text, unicode, "UNICODE(text)", "Gives the Unicode code point of the first character."),
-    func!("T", 1, 1, NONE, 0, Text, t, "T(value)", "Returns the value if it is text, and empty text otherwise."),
-    func!("FIXED", 1, 3, NONE, 0, Text, fixed, "FIXED(number, [decimals], [no_commas])", "Formats a number as text with a fixed number of decimals."),
-    func!("DOLLAR", 1, 2, NONE, 0, Text, dollar, "DOLLAR(number, [decimals])", "Formats a number as text in dollars."),
-    func!("TEXTBEFORE", 2, 6, NONE, XLFN, Text, textbefore, "TEXTBEFORE(text, delimiter, [instance], [match_mode], [match_end], [if_not_found])", "Gives the text that comes before a delimiter."),
-    func!("TEXTAFTER", 2, 6, NONE, XLFN, Text, textafter, "TEXTAFTER(text, delimiter, [instance], [match_mode], [match_end], [if_not_found])", "Gives the text that comes after a delimiter."),
-    func!("TEXTSPLIT", 2, 6, NONE, XLFN, Text, textsplit, "TEXTSPLIT(text, col_delimiter, [row_delimiter], [ignore_empty], [match_mode], [pad_with])", "Splits text into columns and rows at delimiters."),
-    func!("ENCODEURL", 1, 1, NONE, XLFN, Text, encodeurl, "ENCODEURL(text)", "Escapes text so it can be used inside a web address."),
-    func!("VALUETOTEXT", 1, 2, NONE, XLFN, Text, valuetotext, "VALUETOTEXT(value, [format])", "Gives any value as text."),
-    func!("ARRAYTOTEXT", 1, 2, 1, XLFN, Text, arraytotext, "ARRAYTOTEXT(array, [format])", "Lists the values of an array as one text."),
+    func!(
+        "CONCATENATE",
+        1,
+        VAR,
+        NONE,
+        0,
+        Text,
+        concatenate,
+        "CONCATENATE(text1, [text2], ...)",
+        "Joins pieces of text into one."
+    ),
+    func!(
+        "CONCAT",
+        1,
+        VAR,
+        ALL,
+        XLFN,
+        Text,
+        concat,
+        "CONCAT(text1, [text2], ...)",
+        "Joins text from values and whole ranges into one."
+    ),
+    func!(
+        "TEXTJOIN",
+        3,
+        VAR,
+        !0b11,
+        XLFN,
+        Text,
+        textjoin,
+        "TEXTJOIN(delimiter, ignore_empty, text1, [text2], ...)",
+        "Joins text with a delimiter between the pieces."
+    ),
+    func!(
+        "LEFT",
+        1,
+        2,
+        NONE,
+        0,
+        Text,
+        left,
+        "LEFT(text, [count])",
+        "Gives the first characters of a text."
+    ),
+    func!(
+        "RIGHT",
+        1,
+        2,
+        NONE,
+        0,
+        Text,
+        right,
+        "RIGHT(text, [count])",
+        "Gives the last characters of a text."
+    ),
+    func!(
+        "MID",
+        3,
+        3,
+        NONE,
+        0,
+        Text,
+        mid,
+        "MID(text, start, count)",
+        "Gives characters from the middle of a text."
+    ),
+    func!(
+        "LEN",
+        1,
+        1,
+        NONE,
+        0,
+        Text,
+        len,
+        "LEN(text)",
+        "Counts the characters in a text."
+    ),
+    func!(
+        "LOWER",
+        1,
+        1,
+        NONE,
+        0,
+        Text,
+        lower,
+        "LOWER(text)",
+        "Converts text to lower case."
+    ),
+    func!(
+        "UPPER",
+        1,
+        1,
+        NONE,
+        0,
+        Text,
+        upper,
+        "UPPER(text)",
+        "Converts text to upper case."
+    ),
+    func!(
+        "PROPER",
+        1,
+        1,
+        NONE,
+        0,
+        Text,
+        proper,
+        "PROPER(text)",
+        "Capitalises the first letter of every word."
+    ),
+    func!(
+        "TRIM",
+        1,
+        1,
+        NONE,
+        0,
+        Text,
+        trim,
+        "TRIM(text)",
+        "Removes extra spaces, leaving single spaces between words."
+    ),
+    func!(
+        "CLEAN",
+        1,
+        1,
+        NONE,
+        0,
+        Text,
+        clean,
+        "CLEAN(text)",
+        "Removes characters that cannot be printed."
+    ),
+    func!(
+        "SUBSTITUTE",
+        3,
+        4,
+        NONE,
+        0,
+        Text,
+        substitute,
+        "SUBSTITUTE(text, old_text, new_text, [instance])",
+        "Replaces one piece of text with another."
+    ),
+    func!(
+        "REPLACE",
+        4,
+        4,
+        NONE,
+        0,
+        Text,
+        replace,
+        "REPLACE(old_text, start, count, new_text)",
+        "Replaces characters at a position with new text."
+    ),
+    func!(
+        "FIND",
+        2,
+        3,
+        NONE,
+        0,
+        Text,
+        find,
+        "FIND(find_text, within_text, [start])",
+        "Gives the position of one text inside another, matching case."
+    ),
+    func!(
+        "SEARCH",
+        2,
+        3,
+        NONE,
+        0,
+        Text,
+        search,
+        "SEARCH(find_text, within_text, [start])",
+        "Gives the position of one text inside another, ignoring case and allowing wildcards."
+    ),
+    func!(
+        "REPT",
+        2,
+        2,
+        NONE,
+        0,
+        Text,
+        rept,
+        "REPT(text, times)",
+        "Repeats text a number of times."
+    ),
+    func!(
+        "TEXT",
+        2,
+        2,
+        NONE,
+        0,
+        Text,
+        text_fn,
+        "TEXT(value, format)",
+        "Formats a value as text using a number format code."
+    ),
+    func!(
+        "VALUE",
+        1,
+        1,
+        NONE,
+        0,
+        Text,
+        value,
+        "VALUE(text)",
+        "Converts text that looks like a number into a number."
+    ),
+    func!(
+        "NUMBERVALUE",
+        1,
+        3,
+        NONE,
+        XLFN,
+        Text,
+        numbervalue,
+        "NUMBERVALUE(text, [decimal_separator], [group_separator])",
+        "Converts text to a number using the separators you name."
+    ),
+    func!(
+        "EXACT",
+        2,
+        2,
+        NONE,
+        0,
+        Text,
+        exact,
+        "EXACT(text1, text2)",
+        "Checks whether two texts are identical, including case."
+    ),
+    func!(
+        "CHAR",
+        1,
+        1,
+        NONE,
+        0,
+        Text,
+        char_fn,
+        "CHAR(number)",
+        "Gives the character with a code from 1 to 255."
+    ),
+    func!(
+        "CODE",
+        1,
+        1,
+        NONE,
+        0,
+        Text,
+        code,
+        "CODE(text)",
+        "Gives the code of the first character of a text."
+    ),
+    func!(
+        "UNICHAR",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Text,
+        unichar,
+        "UNICHAR(number)",
+        "Gives the character for a Unicode code point."
+    ),
+    func!(
+        "UNICODE",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Text,
+        unicode,
+        "UNICODE(text)",
+        "Gives the Unicode code point of the first character."
+    ),
+    func!(
+        "T",
+        1,
+        1,
+        NONE,
+        0,
+        Text,
+        t,
+        "T(value)",
+        "Returns the value if it is text, and empty text otherwise."
+    ),
+    func!(
+        "FIXED",
+        1,
+        3,
+        NONE,
+        0,
+        Text,
+        fixed,
+        "FIXED(number, [decimals], [no_commas])",
+        "Formats a number as text with a fixed number of decimals."
+    ),
+    func!(
+        "DOLLAR",
+        1,
+        2,
+        NONE,
+        0,
+        Text,
+        dollar,
+        "DOLLAR(number, [decimals])",
+        "Formats a number as text in dollars."
+    ),
+    func!(
+        "TEXTBEFORE",
+        2,
+        6,
+        NONE,
+        XLFN,
+        Text,
+        textbefore,
+        "TEXTBEFORE(text, delimiter, [instance], [match_mode], [match_end], [if_not_found])",
+        "Gives the text that comes before a delimiter."
+    ),
+    func!(
+        "TEXTAFTER",
+        2,
+        6,
+        NONE,
+        XLFN,
+        Text,
+        textafter,
+        "TEXTAFTER(text, delimiter, [instance], [match_mode], [match_end], [if_not_found])",
+        "Gives the text that comes after a delimiter."
+    ),
+    func!(
+        "TEXTSPLIT",
+        2,
+        6,
+        NONE,
+        XLFN,
+        Text,
+        textsplit,
+        "TEXTSPLIT(text, col_delimiter, [row_delimiter], [ignore_empty], [match_mode], [pad_with])",
+        "Splits text into columns and rows at delimiters."
+    ),
+    func!(
+        "ENCODEURL",
+        1,
+        1,
+        NONE,
+        XLFN,
+        Text,
+        encodeurl,
+        "ENCODEURL(text)",
+        "Escapes text so it can be used inside a web address."
+    ),
+    func!(
+        "VALUETOTEXT",
+        1,
+        2,
+        NONE,
+        XLFN,
+        Text,
+        valuetotext,
+        "VALUETOTEXT(value, [format])",
+        "Gives any value as text."
+    ),
+    func!(
+        "ARRAYTOTEXT",
+        1,
+        2,
+        1,
+        XLFN,
+        Text,
+        arraytotext,
+        "ARRAYTOTEXT(array, [format])",
+        "Lists the values of an array as one text."
+    ),
 ];

@@ -60,11 +60,30 @@ struct State {
 
 #[derive(Debug)]
 enum Change {
-    Cell { sheet: SheetId, row: u32, col: u32, before: CellSnap, after: CellSnap },
-    ColWidth { sheet: SheetId, col: u32, before: Option<f32>, after: Option<f32> },
-    RowHeight { sheet: SheetId, row: u32, before: Option<f32>, after: Option<f32> },
+    Cell {
+        sheet: SheetId,
+        row: u32,
+        col: u32,
+        before: CellSnap,
+        after: CellSnap,
+    },
+    ColWidth {
+        sheet: SheetId,
+        col: u32,
+        before: Option<f32>,
+        after: Option<f32>,
+    },
+    RowHeight {
+        sheet: SheetId,
+        row: u32,
+        before: Option<f32>,
+        after: Option<f32>,
+    },
     /// A whole-workbook snapshot, used for structural edits.
-    Snapshot { before: Option<Box<State>>, after: Option<Box<State>> },
+    Snapshot {
+        before: Option<Box<State>>,
+        after: Option<Box<State>>,
+    },
 }
 
 #[derive(Default)]
@@ -120,7 +139,10 @@ impl Default for Workbook {
 
 impl ParseContext for Workbook {
     fn sheet_id(&self, name: &str) -> Option<SheetId> {
-        self.sheets.iter().find(|s| crate::util::eq_text(&s.name, name)).map(|s| s.id)
+        self.sheets
+            .iter()
+            .find(|s| crate::util::eq_text(&s.name, name))
+            .map(|s| s.id)
     }
 }
 
@@ -153,7 +175,8 @@ impl Workbook {
     /// A workbook with one empty sheet.
     pub fn new() -> Workbook {
         let mut wb = Workbook::empty();
-        wb.add_sheet("Sheet1").expect("a fresh workbook accepts its first sheet");
+        wb.add_sheet("Sheet1")
+            .expect("a fresh workbook accepts its first sheet");
         wb.clear_history();
         wb
     }
@@ -215,13 +238,13 @@ impl Workbook {
 
     /// The position of the sheet with this name (case-insensitive).
     pub fn sheet_index(&self, name: &str) -> Option<usize> {
-        self.sheets.iter().position(|s| crate::util::eq_text(&s.name, name))
+        self.sheets
+            .iter()
+            .position(|s| crate::util::eq_text(&s.name, name))
     }
 
     fn reindex(&mut self) {
-        for slot in &mut self.id_index {
-            *slot = u32::MAX;
-        }
+        self.id_index.fill(u32::MAX);
         for (i, s) in self.sheets.iter().enumerate() {
             self.id_index[s.id as usize] = i as u32;
         }
@@ -319,8 +342,14 @@ impl Workbook {
 
     /// Points formulas at sheets that did not exist when they were typed.
     fn resolve_missing_sheets(&mut self) {
-        let names: Vec<(String, SheetId)> = self.sheets.iter().map(|s| (s.name.clone(), s.id)).collect();
-        let lookup = |n: &str| names.iter().find(|(name, _)| crate::util::eq_text(name, n)).map(|(_, id)| *id);
+        let names: Vec<(String, SheetId)> =
+            self.sheets.iter().map(|s| (s.name.clone(), s.id)).collect();
+        let lookup = |n: &str| {
+            names
+                .iter()
+                .find(|(name, _)| crate::util::eq_text(name, n))
+                .map(|(_, id)| *id)
+        };
         let mut changed = false;
         for s in &mut self.sheets {
             for line in &mut s.rows {
@@ -369,7 +398,11 @@ impl Workbook {
     /// Formula text for an expression, without the leading `=`.
     pub fn print_expr(&self, expr: &Expr, xlsx: bool) -> String {
         let lookup = |id: SheetId| self.sheet_by_id(id).map(|s| s.name.clone());
-        Printer { sheet_name: &lookup, xlsx }.print(expr)
+        Printer {
+            sheet_name: &lookup,
+            xlsx,
+        }
+        .print(expr)
     }
 
     /// The cell's formula with its leading `=`, if it has one.
@@ -398,7 +431,9 @@ impl Workbook {
             Value::Number(n) => {
                 let code = &self.styles.get(cell.style).num_fmt;
                 match numfmt::format_kind(code) {
-                    FormatKind::Date | FormatKind::DateTime if (0.0..=crate::date::MAX_SERIAL).contains(n) => {
+                    FormatKind::Date | FormatKind::DateTime
+                        if (0.0..=crate::date::MAX_SERIAL).contains(n) =>
+                    {
                         if n.fract() == 0.0 {
                             numfmt::format_number(*n, "yyyy-mm-dd").text
                         } else {
@@ -427,7 +462,10 @@ impl Workbook {
     /// The cell's value formatted with its number format.
     pub fn formatted(&self, sheet: usize, row: u32, col: u32) -> Formatted {
         match self.cell(sheet, row, col) {
-            None => Formatted { text: String::new(), color: None },
+            None => Formatted {
+                text: String::new(),
+                color: None,
+            },
             Some(c) => numfmt::format_value(&c.value, &self.styles.get(c.style).num_fmt),
         }
     }
@@ -483,16 +521,27 @@ impl Workbook {
     }
 
     pub fn defined_name(&self, name: &str) -> Option<&Expr> {
-        self.names.iter().find(|n| n.name.eq_ignore_ascii_case(name)).map(|n| &n.expr)
+        self.names
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(name))
+            .map(|n| &n.expr)
     }
 
     /// Defines or redefines a name, e.g. `define_name("Rate", "Sheet1!$B$1")`.
     pub fn define_name(&mut self, name: &str, formula: &str) -> Result<(), ParseError> {
-        let valid = name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        let valid = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
             && crate::addr::parse_cell(name).is_none();
         if !valid {
-            return Err(ParseError { message: format!("\"{name}\" is not a valid name."), pos: 0 });
+            return Err(ParseError {
+                message: format!("\"{name}\" is not a valid name."),
+                pos: 0,
+            });
         }
         let expr = self.parse(formula)?;
         self.set_name_expr(name, expr);
@@ -503,16 +552,27 @@ impl Workbook {
     pub fn set_name_expr(&mut self, name: &str, expr: Expr) {
         self.begin_group();
         self.snapshot();
-        match self.names.iter_mut().find(|n| n.name.eq_ignore_ascii_case(name)) {
+        match self
+            .names
+            .iter_mut()
+            .find(|n| n.name.eq_ignore_ascii_case(name))
+        {
             Some(n) => n.expr = expr,
-            None => self.names.push(DefinedName { name: name.to_string(), expr }),
+            None => self.names.push(DefinedName {
+                name: name.to_string(),
+                expr,
+            }),
         }
         self.rebuild();
         self.end_group();
     }
 
     pub fn remove_name(&mut self, name: &str) -> bool {
-        let Some(p) = self.names.iter().position(|n| n.name.eq_ignore_ascii_case(name)) else {
+        let Some(p) = self
+            .names
+            .iter()
+            .position(|n| n.name.eq_ignore_ascii_case(name))
+        else {
             return false;
         };
         self.begin_group();
@@ -527,7 +587,13 @@ impl Workbook {
 
     /// Sets a cell from what a user typed: `=…` is a formula, anything
     /// else is interpreted as a number, date, TRUE/FALSE or text.
-    pub fn set_input(&mut self, sheet: usize, row: u32, col: u32, text: &str) -> Result<(), ParseError> {
+    pub fn set_input(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        text: &str,
+    ) -> Result<(), ParseError> {
         if text.starts_with('=') && text.len() > 1 {
             let expr = self.parse(text)?;
             self.set_content(sheet, row, col, Content::Formula(expr));
@@ -543,7 +609,11 @@ impl Workbook {
             }
             _ => None,
         };
-        let content = if lit.value.is_empty() { Content::Empty } else { Content::Value(lit.value) };
+        let content = if lit.value.is_empty() {
+            Content::Empty
+        } else {
+            Content::Value(lit.value)
+        };
         self.put(sheet, row, col, Some(content), style);
         self.end_group();
         Ok(())
@@ -558,7 +628,13 @@ impl Workbook {
         self.set_content(sheet, row, col, content);
     }
 
-    pub fn set_formula(&mut self, sheet: usize, row: u32, col: u32, text: &str) -> Result<(), ParseError> {
+    pub fn set_formula(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        text: &str,
+    ) -> Result<(), ParseError> {
         let expr = self.parse(text)?;
         self.set_content(sheet, row, col, Content::Formula(expr));
         Ok(())
@@ -575,7 +651,12 @@ impl Workbook {
                 true
             }
             Err(_) => {
-                self.set_content(sheet, row, col, Content::Formula(Expr::Raw(Arc::from(body))));
+                self.set_content(
+                    sheet,
+                    row,
+                    col,
+                    Content::Formula(Expr::Raw(Arc::from(body))),
+                );
                 false
             }
         }
@@ -603,13 +684,24 @@ impl Workbook {
     fn practical(&self, sheet: usize, area: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
         let (rows, cols) = self.sheets[sheet].extent();
         let (r1, c1, r2, c2) = area;
-        (r1, c1, r2.min(rows.max(200).max(r1 + 1) - 1), c2.min(cols.max(52).max(c1 + 1) - 1))
+        (
+            r1,
+            c1,
+            r2.min(rows.max(200).max(r1 + 1) - 1),
+            c2.min(cols.max(52).max(c1 + 1) - 1),
+        )
     }
 
     /// Changes the style of every cell in a block.
-    pub fn update_styles(&mut self, sheet: usize, area: (u32, u32, u32, u32), f: &dyn Fn(&mut Style)) {
+    pub fn update_styles(
+        &mut self,
+        sheet: usize,
+        area: (u32, u32, u32, u32),
+        f: &dyn Fn(&mut Style),
+    ) {
         let (r1, c1, r2, c2) = self.practical(sheet, area);
-        let mut cache: std::collections::HashMap<StyleId, StyleId> = std::collections::HashMap::new();
+        let mut cache: std::collections::HashMap<StyleId, StyleId> =
+            std::collections::HashMap::new();
         self.begin_group();
         for r in r1..=r2 {
             for c in c1..=c2 {
@@ -633,7 +725,13 @@ impl Workbook {
     }
 
     /// Clears the contents and/or the formatting of a block.
-    pub fn clear(&mut self, sheet: usize, area: (u32, u32, u32, u32), contents: bool, formats: bool) {
+    pub fn clear(
+        &mut self,
+        sheet: usize,
+        area: (u32, u32, u32, u32),
+        contents: bool,
+        formats: bool,
+    ) {
         let (r1, c1, r2, c2) = area;
         let stored = self.sheets[sheet].stored_rows();
         if stored == 0 || r1 >= stored {
@@ -667,7 +765,12 @@ impl Workbook {
         if self.recording {
             self.begin_group();
             let id = self.sheets[sheet].id;
-            self.history.open.push(Change::ColWidth { sheet: id, col, before, after: width });
+            self.history.open.push(Change::ColWidth {
+                sheet: id,
+                col,
+                before,
+                after: width,
+            });
             self.end_group();
         }
     }
@@ -681,20 +784,38 @@ impl Workbook {
         if self.recording {
             self.begin_group();
             let id = self.sheets[sheet].id;
-            self.history.open.push(Change::RowHeight { sheet: id, row, before, after: height });
+            self.history.open.push(Change::RowHeight {
+                sheet: id,
+                row,
+                before,
+                after: height,
+            });
             self.end_group();
         }
     }
 
     pub(crate) fn snap(&self, si: usize, row: u32, col: u32) -> CellSnap {
         match self.sheets[si].cell(row, col) {
-            None => CellSnap { content: Content::Empty, style: 0 },
-            Some(c) => CellSnap { content: content_of(c), style: c.style },
+            None => CellSnap {
+                content: Content::Empty,
+                style: 0,
+            },
+            Some(c) => CellSnap {
+                content: content_of(c),
+                style: c.style,
+            },
         }
     }
 
     /// The single place cell contents and styles change.
-    pub(crate) fn put(&mut self, si: usize, row: u32, col: u32, content: Option<Content>, style: Option<StyleId>) {
+    pub(crate) fn put(
+        &mut self,
+        si: usize,
+        row: u32,
+        col: u32,
+        content: Option<Content>,
+        style: Option<StyleId>,
+    ) {
         if row >= MAX_ROWS || col >= MAX_COLS || si >= self.sheets.len() {
             return;
         }
@@ -702,13 +823,20 @@ impl Workbook {
         let key = (sid, row, col);
         let exists = self.sheets[si].cell(row, col).is_some();
         if !exists
-            && matches!(content, None | Some(Content::Empty) | Some(Content::Value(Value::Empty)))
+            && matches!(
+                content,
+                None | Some(Content::Empty) | Some(Content::Value(Value::Empty))
+            )
             && matches!(style, None | Some(0))
         {
             return;
         }
         let record = self.recording && self.history.depth > 0;
-        let before = if record { Some(self.snap(si, row, col)) } else { None };
+        let before = if record {
+            Some(self.snap(si, row, col))
+        } else {
+            None
+        };
 
         if let Some(content) = content {
             self.detach(si, row, col);
@@ -735,8 +863,14 @@ impl Workbook {
                         self.volatile.insert(key);
                     }
                     let c = self.sheets[si].cell_or_create(row, col);
-                    c.formula =
-                        Some(Box::new(Formula { expr, precedents, volatile, spill: None, watch: None, array: false }));
+                    c.formula = Some(Box::new(Formula {
+                        expr,
+                        precedents,
+                        volatile,
+                        spill: None,
+                        watch: None,
+                        array: false,
+                    }));
                 }
             }
             self.seeds.push(key);
@@ -748,7 +882,13 @@ impl Workbook {
         }
         if let Some(before) = before {
             let after = self.snap(si, row, col);
-            self.history.open.push(Change::Cell { sheet: sid, row, col, before, after });
+            self.history.open.push(Change::Cell {
+                sheet: sid,
+                row,
+                col,
+                before,
+                after,
+            });
         }
     }
 
@@ -900,7 +1040,10 @@ impl Workbook {
                 if volatile {
                     self.volatile.insert(key);
                 }
-                if let Some(f) = self.sheets[si].cell_mut(r, c).and_then(|cell| cell.formula.as_mut()) {
+                if let Some(f) = self.sheets[si]
+                    .cell_mut(r, c)
+                    .and_then(|cell| cell.formula.as_mut())
+                {
                     f.precedents = precedents;
                     f.volatile = volatile;
                     f.spill = None;
@@ -927,7 +1070,8 @@ impl Workbook {
     }
 
     fn in_progress(&self, key: CellKey) -> bool {
-        self.cell_at(key).is_some_and(|c| c.flags & IN_PROGRESS != 0)
+        self.cell_at(key)
+            .is_some_and(|c| c.flags & IN_PROGRESS != 0)
     }
 
     /// Flags a formula cell as dirty. Returns false if it already was, or is not a formula.
@@ -978,7 +1122,11 @@ impl Workbook {
             }
             self.deps.for_each_dependent(k, &mut |d| found.push(d));
             // The cells an array formula spills into change when it does.
-            if let Some((rows, cols)) = self.cell_at(k).and_then(|c| c.formula.as_ref()).and_then(|f| f.spill) {
+            if let Some((rows, cols)) = self
+                .cell_at(k)
+                .and_then(|c| c.formula.as_ref())
+                .and_then(|f| f.spill)
+            {
                 for i in 0..rows {
                     for j in 0..cols {
                         if i != 0 || j != 0 {
@@ -1016,7 +1164,11 @@ impl Workbook {
         self.seeds.clear();
         let dirty = order.len();
         let evaluated = self.run(order);
-        self.stats = RecalcStats { dirty, evaluated, full };
+        self.stats = RecalcStats {
+            dirty,
+            evaluated,
+            full,
+        };
     }
 
     /// Recalculates every formula in the workbook.
@@ -1032,7 +1184,11 @@ impl Workbook {
 
     fn eval_cell(&self, key: CellKey) -> (Value, Vec<CellKey>, bool) {
         let (sid, row, col) = key;
-        let Some(expr) = self.cell_at(key).and_then(|c| c.formula.as_ref()).map(|f| &f.expr) else {
+        let Some(expr) = self
+            .cell_at(key)
+            .and_then(|c| c.formula.as_ref())
+            .map(|f| &f.expr)
+        else {
             return (Value::Empty, Vec::new(), false);
         };
         let mut ctx = EvalCtx::new(self, sid, row, col);
@@ -1076,11 +1232,17 @@ impl Workbook {
                 if let Some(c) = self.cell_at_mut(key) {
                     c.flags |= IN_PROGRESS;
                 }
-                let cycle = blocked.iter().copied().find(|b| *b == key || self.in_progress(*b));
+                let cycle = blocked
+                    .iter()
+                    .copied()
+                    .find(|b| *b == key || self.in_progress(*b));
                 match cycle {
                     Some(start) => {
                         // Everything from `start` up to here is waiting on itself.
-                        let pos = stack.iter().rposition(|k| *k == start).unwrap_or(stack.len() - 1);
+                        let pos = stack
+                            .iter()
+                            .rposition(|k| *k == start)
+                            .unwrap_or(stack.len() - 1);
                         let tail: Vec<CellKey> = stack.drain(pos..).collect();
                         for k in tail {
                             if self.in_progress(k) {
@@ -1098,8 +1260,12 @@ impl Workbook {
         }
         // Only reached with cells still dirty if the safety limit tripped.
         if evaluated > limit {
-            let leftovers: Vec<CellKey> =
-                order.iter().chain(stack.iter()).copied().filter(|k| self.is_dirty(*k)).collect();
+            let leftovers: Vec<CellKey> = order
+                .iter()
+                .chain(stack.iter())
+                .copied()
+                .filter(|k| self.is_dirty(*k))
+                .collect();
             for k in leftovers {
                 if let Some(c) = self.cell_at_mut(k) {
                     c.value = Value::Error(ErrorKind::Circ);
@@ -1146,7 +1312,10 @@ impl Workbook {
         let Some(si) = self.index_of(sid) else {
             return;
         };
-        let (old_spill, old_watch) = match self.sheets[si].cell(row, col).and_then(|c| c.formula.as_ref()) {
+        let (old_spill, old_watch) = match self.sheets[si]
+            .cell(row, col)
+            .and_then(|c| c.formula.as_ref())
+        {
             Some(f) => (f.spill, f.watch),
             None => (None, None),
         };
@@ -1272,7 +1441,14 @@ impl Workbook {
         self.structural(sheet, false, at, count, false)
     }
 
-    fn structural(&mut self, si: usize, rows: bool, at: u32, count: u32, insert: bool) -> Result<(), String> {
+    fn structural(
+        &mut self,
+        si: usize,
+        rows: bool,
+        at: u32,
+        count: u32,
+        insert: bool,
+    ) -> Result<(), String> {
         if count == 0 || si >= self.sheets.len() {
             return Ok(());
         }
@@ -1287,7 +1463,13 @@ impl Workbook {
                 return Err("There is no room: cells would be pushed off the sheet.".into());
             }
         }
-        let edit = StructuralEdit { sheet: self.sheets[si].id, rows, at, count, insert };
+        let edit = StructuralEdit {
+            sheet: self.sheets[si].id,
+            rows,
+            at,
+            count,
+            insert,
+        };
         self.begin_group();
         self.snapshot();
 
@@ -1323,8 +1505,15 @@ impl Workbook {
             }
         }
         // Sizes and merged blocks move with their rows and columns.
-        let sizes = if rows { &mut sheet.row_heights } else { &mut sheet.col_widths };
-        *sizes = std::mem::take(sizes).into_iter().filter_map(|(k, v)| edit.map(k).map(|k| (k, v))).collect();
+        let sizes = if rows {
+            &mut sheet.row_heights
+        } else {
+            &mut sheet.col_widths
+        };
+        *sizes = std::mem::take(sizes)
+            .into_iter()
+            .filter_map(|(k, v)| edit.map(k).map(|k| (k, v)))
+            .collect();
         sheet.merges = std::mem::take(&mut sheet.merges)
             .into_iter()
             .filter_map(|(r1, c1, r2, c2)| {
@@ -1375,7 +1564,8 @@ impl Workbook {
                 self.history.undo.remove(0);
             }
             // Snapshots are heavy; keep only the most recent few.
-            let is_snapshot = |g: &Vec<Change>| g.iter().any(|c| matches!(c, Change::Snapshot { .. }));
+            let is_snapshot =
+                |g: &Vec<Change>| g.iter().any(|c| matches!(c, Change::Snapshot { .. }));
             let snapshots = self.history.undo.iter().filter(|g| is_snapshot(g)).count();
             if snapshots > SNAPSHOT_LIMIT {
                 if let Some(oldest) = self.history.undo.iter().position(is_snapshot) {
@@ -1412,12 +1602,20 @@ impl Workbook {
                 id_index: self.id_index.clone(),
                 names: self.names.clone(),
             };
-            self.history.open.push(Change::Snapshot { before: Some(Box::new(state)), after: None });
+            self.history.open.push(Change::Snapshot {
+                before: Some(Box::new(state)),
+                after: None,
+            });
         }
     }
 
+    #[allow(clippy::boxed_local)]
     fn swap_state(&mut self, incoming: Box<State>) -> Box<State> {
-        let State { sheets, id_index, names } = *incoming;
+        let State {
+            sheets,
+            id_index,
+            names,
+        } = *incoming;
         let outgoing = State {
             sheets: std::mem::replace(&mut self.sheets, sheets),
             id_index: std::mem::replace(&mut self.id_index, id_index),
@@ -1429,13 +1627,24 @@ impl Workbook {
 
     fn apply(&mut self, change: &mut Change, undo: bool) {
         match change {
-            Change::Cell { sheet, row, col, before, after } => {
+            Change::Cell {
+                sheet,
+                row,
+                col,
+                before,
+                after,
+            } => {
                 if let Some(si) = self.index_of(*sheet) {
                     let s = if undo { before } else { after };
                     self.put(si, *row, *col, Some(s.content.clone()), Some(s.style));
                 }
             }
-            Change::ColWidth { sheet, col, before, after } => {
+            Change::ColWidth {
+                sheet,
+                col,
+                before,
+                after,
+            } => {
                 if let Some(si) = self.index_of(*sheet) {
                     match if undo { *before } else { *after } {
                         Some(w) => self.sheets[si].col_widths.insert(*col, w),
@@ -1443,7 +1652,12 @@ impl Workbook {
                     };
                 }
             }
-            Change::RowHeight { sheet, row, before, after } => {
+            Change::RowHeight {
+                sheet,
+                row,
+                before,
+                after,
+            } => {
                 if let Some(si) = self.index_of(*sheet) {
                     match if undo { *before } else { *after } {
                         Some(h) => self.sheets[si].row_heights.insert(*row, h),

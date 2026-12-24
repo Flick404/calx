@@ -12,8 +12,12 @@ use calx_core::{parse_cell, Workbook};
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let corpus = args.next().expect("usage: corpus_xlsx <corpus.tsv> <out.xlsx>");
-    let out = args.next().expect("usage: corpus_xlsx <corpus.tsv> <out.xlsx>");
+    let corpus = args
+        .next()
+        .expect("usage: corpus_xlsx <corpus.tsv> <out.xlsx>");
+    let out = args
+        .next()
+        .expect("usage: corpus_xlsx <corpus.tsv> <out.xlsx>");
     let text = std::fs::read_to_string(&corpus).expect("cannot read the corpus");
     let mut wb = Workbook::new();
     wb.rename_sheet(0, "T").unwrap();
@@ -36,7 +40,8 @@ fn main() {
             wb.set_input(index, r, c, input).expect("bad fixture input");
         } else {
             // Formulas go in column A, leaving room below for nothing to spill into.
-            wb.set_input(0, row, 0, line.trim_start_matches('~')).expect("corpus formula");
+            wb.set_input(0, row, 0, line.trim_start_matches('~'))
+                .expect("corpus formula");
             row += 1;
         }
     }

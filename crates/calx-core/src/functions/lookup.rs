@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use super::criteria::{has_wildcards, wildcard_match};
 use super::grid::Grid;
-use super::{arg, func, num, text, val, EvalCtx, FnResult, FuncSpec, Operand, ALL, NONE, VOLATILE, XLFN};
+use super::{
+    arg, func, num, text, val, EvalCtx, FnResult, FuncSpec, Operand, ALL, NONE, VOLATILE, XLFN,
+};
 use crate::addr::{col_name, Area, MAX_COLS, MAX_ROWS};
 use crate::ast::quote_sheet_name;
 use crate::eval::compare;
@@ -41,11 +43,21 @@ struct Line<'g> {
 
 impl<'g> Line<'g> {
     fn column(c: &EvalCtx, grid: &'g Grid, col: usize) -> Line<'g> {
-        Line { grid, vertical: true, fixed: col, len: grid.data_rows(c) }
+        Line {
+            grid,
+            vertical: true,
+            fixed: col,
+            len: grid.data_rows(c),
+        }
     }
 
     fn row(c: &EvalCtx, grid: &'g Grid, row: usize) -> Line<'g> {
-        Line { grid, vertical: false, fixed: row, len: grid.data_cols(c) }
+        Line {
+            grid,
+            vertical: false,
+            fixed: row,
+            len: grid.data_cols(c),
+        }
     }
 
     /// The line a one-dimensional grid forms, or `None` for a 2-D block.
@@ -84,9 +96,17 @@ fn exact(needle: &Value, v: &Value, wild: bool) -> bool {
     }
 }
 
-fn find_exact(c: &EvalCtx, line: &Line, needle: &Value, wild: bool, reverse: bool) -> Option<usize> {
+fn find_exact(
+    c: &EvalCtx,
+    line: &Line,
+    needle: &Value,
+    wild: bool,
+    reverse: bool,
+) -> Option<usize> {
     if reverse {
-        (0..line.len).rev().find(|&i| exact(needle, line.get(c, i), wild))
+        (0..line.len)
+            .rev()
+            .find(|&i| exact(needle, line.get(c, i), wild))
     } else {
         (0..line.len).find(|&i| exact(needle, line.get(c, i), wild))
     }
@@ -135,10 +155,19 @@ fn find_at_least_desc(c: &EvalCtx, line: &Line, needle: &Value) -> Option<usize>
 
 /// Unsorted data: an exact match, or failing that the nearest value below
 /// (`direction < 0`) or above (`direction > 0`) the needle.
-fn find_nearest(c: &EvalCtx, line: &Line, needle: &Value, direction: i32, reverse: bool) -> Option<usize> {
+fn find_nearest(
+    c: &EvalCtx,
+    line: &Line,
+    needle: &Value,
+    direction: i32,
+    reverse: bool,
+) -> Option<usize> {
     let mut best: Option<usize> = None;
-    let order: Box<dyn Iterator<Item = usize>> =
-        if reverse { Box::new((0..line.len).rev()) } else { Box::new(0..line.len) };
+    let order: Box<dyn Iterator<Item = usize>> = if reverse {
+        Box::new((0..line.len).rev())
+    } else {
+        Box::new(0..line.len)
+    };
     for i in order {
         let v = line.get(c, i);
         if type_rank(v) != type_rank(needle) {
@@ -147,7 +176,8 @@ fn find_nearest(c: &EvalCtx, line: &Line, needle: &Value, direction: i32, revers
         match compare(v, needle) {
             Ordering::Equal => return Some(i),
             ord => {
-                let on_side = (direction < 0 && ord == Ordering::Less) || (direction > 0 && ord == Ordering::Greater);
+                let on_side = (direction < 0 && ord == Ordering::Less)
+                    || (direction > 0 && ord == Ordering::Greater);
                 if !on_side {
                     continue;
                 }
@@ -155,7 +185,8 @@ fn find_nearest(c: &EvalCtx, line: &Line, needle: &Value, direction: i32, revers
                     None => true,
                     Some(b) => {
                         let cur = compare(v, line.get(c, b));
-                        (direction < 0 && cur == Ordering::Greater) || (direction > 0 && cur == Ordering::Less)
+                        (direction < 0 && cur == Ordering::Greater)
+                            || (direction > 0 && cur == Ordering::Less)
                     }
                 };
                 if closer {
@@ -254,7 +285,11 @@ fn lookup(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     // A block is searched along its longer side: the first column when it
     // is at least as tall as it is wide, the first row otherwise.
     let vertical = grid.rows() >= grid.cols();
-    let line = if vertical { Line::column(c, &grid, 0) } else { Line::row(c, &grid, 0) };
+    let line = if vertical {
+        Line::column(c, &grid, 0)
+    } else {
+        Line::row(c, &grid, 0)
+    };
     let Some(i) = find_at_most(c, &line, &needle) else {
         return Err(ErrorKind::NA);
     };
@@ -304,7 +339,13 @@ fn match_fn(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 }
 
 /// The search XLOOKUP and XMATCH share.
-fn xfind(c: &EvalCtx, line: &Line, needle: &Value, match_mode: f64, search_mode: f64) -> Result<Option<usize>, ErrorKind> {
+fn xfind(
+    c: &EvalCtx,
+    line: &Line,
+    needle: &Value,
+    match_mode: f64,
+    search_mode: f64,
+) -> Result<Option<usize>, ErrorKind> {
     let (mm, sm) = (match_mode.trunc() as i64, search_mode.trunc() as i64);
     if !matches!(mm, -1..=2) || !matches!(sm, -2 | -1 | 1 | 2) {
         return Err(ErrorKind::Value);
@@ -312,7 +353,9 @@ fn xfind(c: &EvalCtx, line: &Line, needle: &Value, match_mode: f64, search_mode:
     let reverse = sm == -1;
     Ok(match (mm, sm) {
         (0, 2) => find_at_most(c, line, needle).filter(|&i| exact(needle, line.get(c, i), false)),
-        (0, -2) => find_at_least_desc(c, line, needle).filter(|&i| exact(needle, line.get(c, i), false)),
+        (0, -2) => {
+            find_at_least_desc(c, line, needle).filter(|&i| exact(needle, line.get(c, i), false))
+        }
         (0, _) => find_exact(c, line, needle, false, reverse),
         (2, _) => find_exact(c, line, needle, true, reverse),
         (-1, 2) => find_at_most(c, line, needle),
@@ -325,7 +368,13 @@ fn xmatch(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let needle = needle_of(c, &a[0])?;
     let grid = Grid::new(&a[1]);
     let line = Line::of_vector(c, &grid).ok_or(ErrorKind::Value)?;
-    let hit = xfind(c, &line, &needle, c.num_or(a, 2, 0.0)?, c.num_or(a, 3, 1.0)?)?;
+    let hit = xfind(
+        c,
+        &line,
+        &needle,
+        c.num_or(a, 2, 0.0)?,
+        c.num_or(a, 3, 1.0)?,
+    )?;
     match hit {
         Some(i) => num(i as f64 + 1.0),
         None => Err(ErrorKind::NA),
@@ -338,7 +387,13 @@ fn xlookup(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let result = Grid::new(&a[2]);
     let line = Line::of_vector(c, &grid).ok_or(ErrorKind::Value)?;
     let vertical = line.vertical;
-    let hit = xfind(c, &line, &needle, c.num_or(a, 4, 0.0)?, c.num_or(a, 5, 1.0)?)?;
+    let hit = xfind(
+        c,
+        &line,
+        &needle,
+        c.num_or(a, 4, 0.0)?,
+        c.num_or(a, 5, 1.0)?,
+    )?;
     let Some(i) = hit else {
         return match c.opt(a, 3) {
             Some(fallback) => Ok(fallback.clone()),
@@ -409,7 +464,13 @@ fn offset(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     if r1 < 0 || c1 < 0 || r2 >= MAX_ROWS as i64 || c2 >= MAX_COLS as i64 {
         return Err(ErrorKind::Ref);
     }
-    Ok(Operand::Ref(Area { sheet: base.sheet, r1: r1 as u32, c1: c1 as u32, r2: r2 as u32, c2: c2 as u32 }))
+    Ok(Operand::Ref(Area {
+        sheet: base.sheet,
+        r1: r1 as u32,
+        c1: c1 as u32,
+        r2: r2 as u32,
+        c2: c2 as u32,
+    }))
 }
 
 fn indirect(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -425,8 +486,14 @@ fn indirect(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 }
 
 fn sequence_of(count: u32, first: u32, vertical: bool) -> FnResult {
-    let values: Vec<Value> = (0..count).map(|i| Value::Number((first + i + 1) as f64)).collect();
-    Ok(Operand::Val(Value::from(if vertical { Array::column(values) } else { Array::row_of(values) })))
+    let values: Vec<Value> = (0..count)
+        .map(|i| Value::Number((first + i + 1) as f64))
+        .collect();
+    Ok(Operand::Val(Value::from(if vertical {
+        Array::column(values)
+    } else {
+        Array::row_of(values)
+    })))
 }
 
 fn row(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
@@ -491,7 +558,13 @@ fn address(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
             r as u32
         )
     } else {
-        let part = |n: f64, absolute: bool| if absolute { format!("{n}") } else { format!("[{n}]") };
+        let part = |n: f64, absolute: bool| {
+            if absolute {
+                format!("{n}")
+            } else {
+                format!("[{n}]")
+            }
+        };
         format!("R{}C{}", part(r, abs_row), part(k, abs_col))
     };
     match c.opt(a, 4) {

@@ -5,9 +5,16 @@
 //! list, the same share each time, so that a piece of a sheet tends to be
 //! worked on by the core that already has it in its cache; a thread that
 //! finishes early helps with what is left, so pieces of uneven size still
-//! balance out. Where there are no threads to use (in the browser, or when the pool
-//! is already busy with someone else's work) the calls simply run one after
-//! another on the calling thread, so callers never need a second code path.
+//! balance out. Where there are no threads to use (in the browser, or when
+//! the pool is already busy with someone else's work) the calls simply run
+//! one after another on the calling thread, so callers never need a second
+//! code path.
+//!
+//! Recalculation hands out many short jobs in a row, each a fraction of a
+//! millisecond of work, so what counts here is how little it costs to hand
+//! a job out and to know that it is done. Idle workers therefore watch for
+//! the next job for a few milliseconds before they go to sleep, and a
+//! worker joins and leaves a job without taking a lock.
 
 /// How many threads a call to [`for_each`] can use, the caller included.
 pub(crate) fn width() -> usize {
@@ -42,59 +49,48 @@ mod imp {
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
-
-    type Run = dyn Fn(usize) + Sync;
+    use std::time::{Duration, Instant};
 
     /// The work on offer: call `run(i)` for every `i` below `total`. A call
     /// for an item somebody else has taken does nothing; `left` counts the
-    /// items nobody has taken yet.
-    #[derive(Clone, Copy)]
-    struct Job {
-        run: *const Run,
-        left: *const AtomicUsize,
+    /// items nobody has taken yet. It lives on the stack of the thread that
+    /// offers it.
+    struct Job<'a> {
+        run: &'a (dyn Fn(usize) + Sync),
+        left: &'a AtomicUsize,
         total: usize,
     }
 
-    /// Thread `who` of `threads` works through a job: its own share of the
-    /// items first, then whatever is left.
-    ///
-    /// # Safety
-    /// The job must still be on offer, or the caller must have joined it.
-    unsafe fn work(job: Job, who: usize, threads: usize) {
-        let run = &*job.run;
-        let left = &*job.left;
-        let (from, to) = (who * job.total / threads, (who + 1) * job.total / threads);
-        for i in from..to {
-            run(i);
-        }
-        if left.load(Ordering::Relaxed) > 0 {
-            for i in 0..job.total {
-                run(i);
+    impl Job<'_> {
+        /// Thread `who` of `threads` works through the job: its own share
+        /// of the items first, then whatever is left.
+        fn work(&self, who: usize, threads: usize) {
+            let (from, to) = (who * self.total / threads, (who + 1) * self.total / threads);
+            for i in from..to {
+                (self.run)(i);
+            }
+            if self.left.load(Ordering::Relaxed) > 0 {
+                for i in 0..self.total {
+                    (self.run)(i);
+                }
             }
         }
     }
 
-    // SAFETY: the pointers are only followed while the `for_each` call that
-    // published the job is still waiting for its workers; see `for_each`.
-    unsafe impl Send for Job {}
-
-    struct State {
-        job: Option<Job>,
-        /// Counts jobs, so that a worker never joins the same job twice.
-        epoch: u64,
-        /// Workers currently inside a job.
-        active: usize,
-        panicked: bool,
-    }
-
     struct Shared {
-        state: Mutex<State>,
+        /// The job on offer, or null.
+        job: AtomicPtr<Job<'static>>,
+        /// Counts the jobs offered so far.
+        epoch: AtomicU64,
+        /// Workers that may be looking at `job`.
+        active: AtomicUsize,
+        /// Workers asleep on `wake`.
+        sleepers: AtomicUsize,
+        panicked: AtomicBool,
+        lock: Mutex<()>,
         wake: Condvar,
-        done: Condvar,
-        /// A copy of `State::epoch` that workers can watch without the lock.
-        hint: AtomicU64,
     }
 
     struct Pool {
@@ -104,10 +100,9 @@ mod imp {
         busy: Mutex<()>,
     }
 
-    /// How long an idle worker keeps looking for the next job before it
-    /// goes to sleep. Recalculation hands out several jobs in a row, and a
-    /// sleeping thread takes far longer to start than a job takes to run.
-    const LINGER: std::time::Duration = std::time::Duration::from_micros(3000);
+    /// How long an idle worker keeps watching for the next job before it
+    /// goes to sleep. Waking a sleeping thread takes longer than most jobs do.
+    const LINGER: Duration = Duration::from_millis(3);
 
     fn pool() -> &'static Pool {
         static POOL: OnceLock<Pool> = OnceLock::new();
@@ -117,15 +112,13 @@ mod imp {
                 .unwrap_or(1)
                 .min(64);
             let shared = Arc::new(Shared {
-                state: Mutex::new(State {
-                    job: None,
-                    epoch: 0,
-                    active: 0,
-                    panicked: false,
-                }),
+                job: AtomicPtr::new(std::ptr::null_mut()),
+                epoch: AtomicU64::new(0),
+                active: AtomicUsize::new(0),
+                sleepers: AtomicUsize::new(0),
+                panicked: AtomicBool::new(false),
+                lock: Mutex::new(()),
                 wake: Condvar::new(),
-                done: Condvar::new(),
-                hint: AtomicU64::new(0),
             });
             let mut workers = 0;
             for i in 1..threads {
@@ -152,61 +145,56 @@ mod imp {
     fn worker(shared: &Shared, who: usize, threads: usize) {
         let mut seen = 0u64;
         loop {
-            // Watch for a new job for a moment before sleeping.
-            let idle = std::time::Instant::now();
+            // Watch for the next job for a while, then sleep until one is offered.
+            let idle = Instant::now();
             let mut spins = 0u32;
-            while shared.hint.load(Ordering::Relaxed) == seen {
+            while shared.epoch.load(Ordering::SeqCst) == seen {
                 std::hint::spin_loop();
-                spins += 1;
-                if spins % 256 == 0 && idle.elapsed() > LINGER {
+                spins = spins.wrapping_add(1);
+                if spins % 512 == 0 && idle.elapsed() > LINGER {
+                    let mut guard = shared.lock.lock().unwrap_or_else(|p| p.into_inner());
+                    shared.sleepers.fetch_add(1, Ordering::SeqCst);
+                    while shared.epoch.load(Ordering::SeqCst) == seen {
+                        guard = shared.wake.wait(guard).unwrap_or_else(|p| p.into_inner());
+                    }
+                    shared.sleepers.fetch_sub(1, Ordering::SeqCst);
                     break;
                 }
             }
-            let job = {
-                let mut state = shared.state.lock().unwrap();
-                loop {
-                    match state.job {
-                        // SAFETY: the job is still on offer, so its counter is alive.
-                        Some(job)
-                            if state.epoch != seen
-                                && unsafe { (*job.left).load(Ordering::Relaxed) } > 0 =>
-                        {
-                            seen = state.epoch;
-                            state.active += 1;
-                            break job;
-                        }
-                        _ => {
-                            // A job that is over, or was never on offer here.
-                            seen = state.epoch;
-                            state = shared.wake.wait(state).unwrap();
-                        }
-                    }
+            seen = shared.epoch.load(Ordering::SeqCst);
+            // Say "I may be looking at the job" before looking: the thread
+            // that offers a job takes it back first and then waits for
+            // `active` to fall to zero, so either it sees this worker and
+            // waits for it, or this worker finds the job gone.
+            shared.active.fetch_add(1, Ordering::SeqCst);
+            let job = shared.job.load(Ordering::SeqCst);
+            if !job.is_null() {
+                // SAFETY: see above; the job outlives every worker counted in `active`.
+                let job = unsafe { &*job };
+                if job.left.load(Ordering::Relaxed) > 0
+                    && catch_unwind(AssertUnwindSafe(|| job.work(who, threads))).is_err()
+                {
+                    shared.panicked.store(true, Ordering::SeqCst);
                 }
-            };
-            // SAFETY: `active` was raised under the lock while the job was
-            // still on offer, and `for_each` waits for it to fall back to
-            // zero before the things these pointers refer to go away.
-            let outcome = catch_unwind(AssertUnwindSafe(|| unsafe { work(job, who, threads) }));
-            let mut state = shared.state.lock().unwrap();
-            if outcome.is_err() {
-                state.panicked = true;
             }
-            state.active -= 1;
-            if state.active == 0 {
-                shared.done.notify_all();
-            }
+            shared.active.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
-    /// Takes the job off offer and waits for the workers that joined it.
+    /// Takes the job back and waits for the workers that may be using it.
     struct Finish<'a>(&'a Shared);
 
     impl Drop for Finish<'_> {
         fn drop(&mut self) {
-            let mut state = self.0.state.lock().unwrap();
-            state.job = None;
-            while state.active > 0 {
-                state = self.0.done.wait(state).unwrap();
+            self.0.job.store(std::ptr::null_mut(), Ordering::SeqCst);
+            let mut spins = 0u32;
+            while self.0.active.load(Ordering::SeqCst) != 0 {
+                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if spins % 4096 == 0 {
+                    // A worker was put off the processor in the middle of a piece.
+                    std::thread::yield_now();
+                }
             }
         }
     }
@@ -226,49 +214,37 @@ mod imp {
                 return;
             }
         };
+        let shared = &*pool.shared;
         let total = items.len();
         let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|t| Mutex::new(Some(t))).collect();
         let left = AtomicUsize::new(total);
         let run = |i: usize| {
-            let item = slots[i].lock().unwrap().take();
+            let item = slots[i].lock().unwrap_or_else(|p| p.into_inner()).take();
             if let Some(item) = item {
                 left.fetch_sub(1, Ordering::Relaxed);
                 f(item);
             }
         };
-        let run_ref: &(dyn Fn(usize) + Sync) = &run;
-        // SAFETY: this only erases the lifetime of the borrow. The `Finish`
-        // guard below does not let this function return, even by a panic,
-        // while any worker can still use the pointer.
-        let run_ptr: *const Run =
-            unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), *const Run>(run_ref) };
-        {
-            let mut state = pool.shared.state.lock().unwrap();
-            state.job = Some(Job {
-                run: run_ptr,
-                left: &left,
-                total,
-            });
-            state.epoch += 1;
-            state.panicked = false;
-            pool.shared.hint.store(state.epoch, Ordering::Relaxed);
+        let job = Job {
+            run: &run,
+            left: &left,
+            total,
+        };
+        shared.panicked.store(false, Ordering::SeqCst);
+        // SAFETY: only the lifetime is erased. `Finish` takes the pointer
+        // back and waits for every worker that may have read it before this
+        // function returns, even by a panic.
+        let erased = &job as *const Job<'_> as *mut Job<'static>;
+        shared.job.store(erased, Ordering::SeqCst);
+        shared.epoch.fetch_add(1, Ordering::SeqCst);
+        if shared.sleepers.load(Ordering::SeqCst) > 0 {
+            let _guard = shared.lock.lock().unwrap_or_else(|p| p.into_inner());
+            shared.wake.notify_all();
         }
-        pool.shared.wake.notify_all();
-        let finish = Finish(&pool.shared);
-        // SAFETY: the job was published just above and `finish` keeps it alive.
-        unsafe {
-            work(
-                Job {
-                    run: run_ptr,
-                    left: &left,
-                    total,
-                },
-                0,
-                pool.workers + 1,
-            );
-        }
+        let finish = Finish(shared);
+        job.work(0, pool.workers + 1);
         drop(finish);
-        if pool.shared.state.lock().unwrap().panicked {
+        if shared.panicked.load(Ordering::SeqCst) {
             panic!("a calculation thread panicked");
         }
     }
@@ -281,7 +257,7 @@ mod tests {
 
     #[test]
     fn every_item_is_handled_once() {
-        for round in 0..50 {
+        for round in 0..200 {
             let n = 1 + round * 7;
             let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
             for_each((0..n).collect(), |i: usize| {
@@ -312,6 +288,19 @@ mod tests {
             });
         });
         assert_eq!(total.load(Ordering::Relaxed), 64);
+    }
+
+    #[test]
+    fn jobs_after_a_pause_still_run() {
+        // Long enough for the workers to have gone to sleep in between.
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let count = AtomicUsize::new(0);
+            for_each((0..500).collect(), |_: usize| {
+                count.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(count.load(Ordering::Relaxed), 500);
+        }
     }
 
     #[test]

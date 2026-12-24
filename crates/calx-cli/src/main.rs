@@ -31,6 +31,7 @@ USAGE
         --repeat <n>                     Report the median of n runs (default 5)
         --save <file.xlsx>               Also save the sheet, to time another program on it
         --read <file.xlsx>               Instead, time reading a saved workbook
+        --trace                          Also show where a full recalculation spends its time
   calx-cli --version
 
 Files are read by extension: .xlsx, .xlsm, .csv, .tsv, .txt.";

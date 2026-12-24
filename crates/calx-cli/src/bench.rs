@@ -161,6 +161,11 @@ fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
     (out, started.elapsed().as_secs_f64() * 1e3)
 }
 
+/// The quickest of the samples.
+fn best(samples: &[f64]) -> f64 {
+    samples.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
 fn median(samples: &mut [f64]) -> f64 {
     samples.sort_by(|a, b| a.total_cmp(b));
     match samples.len() {
@@ -181,6 +186,7 @@ fn line(label: &str, ms: f64, note: &str) {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let (positional, options) = split_args(args, &["--sheet", "--repeat", "--save", "--read"]);
+    let trace = options.contains_key("--trace");
     let repeat: usize = match options.get("--repeat") {
         Some(v) => v
             .parse()
@@ -224,6 +230,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .join(" ");
 
     let mut samples: Vec<f64> = (0..repeat).map(|_| timed(|| wb.recalc_all()).1).collect();
+    let full_best = best(&samples);
     let full = median(&mut samples);
 
     // Writing and reading come before the edits, so that a saved file holds
@@ -256,9 +263,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     line("first recalculation", first, "");
     let rate = formulas as f64 / (full / 1e3);
     let rate = if rate >= 1e6 {
-        format!("{:.1} million formulas a second", rate / 1e6)
+        format!(
+            "{:.1} million formulas a second; quickest run {full_best:.3} ms",
+            rate / 1e6
+        )
     } else {
-        format!("{rate:.0} formulas a second")
+        format!("{rate:.0} formulas a second; quickest run {full_best:.3} ms")
     };
     line("recalculate everything", full, &rate);
     for &(r, c, value) in &edits {
@@ -272,19 +282,55 @@ pub fn run(args: &[String]) -> Result<(), String> {
             follow = wb.stats().dirty;
             samples.push(ms);
         }
+        let quickest = best(&samples);
         line(
             &format!(
                 "change {} to {value} ({follow} formulas follow)",
                 cell_name(r, c)
             ),
             median(&mut samples),
-            "",
+            &format!("quickest run {quickest:.3} ms"),
         );
     }
     let size = format!("{:.1} MB", bytes.len() as f64 / 1e6);
     line("write .xlsx", written, &size);
     line("read .xlsx and recalculate", read_back, "");
     println!("  check {check}");
+    if trace {
+        // Where a full recalculation spends its time: the quickest of each part.
+        let mut best: Vec<(String, f64, usize)> = Vec::new();
+        calx_core::trace::enable(true);
+        for _ in 0..repeat.max(5) {
+            wb.recalc_all();
+            // Parts that occur more than once in a pass (single formulas) are added up.
+            let mut pass: Vec<(String, f64, usize)> = Vec::new();
+            for (label, ms) in calx_core::trace::take() {
+                match pass.iter_mut().find(|(l, _, _)| *l == label) {
+                    Some(entry) => {
+                        entry.1 += ms;
+                        entry.2 += 1;
+                    }
+                    None => pass.push((label, ms, 1)),
+                }
+            }
+            for (label, ms, n) in pass {
+                match best.iter_mut().find(|(l, _, _)| *l == label) {
+                    Some(entry) => entry.1 = entry.1.min(ms),
+                    None => best.push((label, ms, n)),
+                }
+            }
+        }
+        calx_core::trace::enable(false);
+        println!("  the parts of recalculating everything, at their quickest:");
+        for (label, ms, n) in best {
+            let times = if n > 1 {
+                format!(" (x{n})")
+            } else {
+                String::new()
+            };
+            println!("    {:<44}{ms:>10.3} ms{times}", label);
+        }
+    }
     Ok(())
 }
 

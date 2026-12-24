@@ -1558,7 +1558,12 @@ impl Workbook {
 
     /// Brings every formula up to date with the edits made since the last call.
     pub fn recalc(&mut self) {
-        self.regroup();
+        let _all = crate::trace::span(|| "recalc".to_string());
+        {
+            let _t = crate::trace::span(|| "settle new formulas".to_string());
+            self.regroup();
+        }
+        let _mark = crate::trace::span(|| "find what is out of date".to_string());
         let mut order: Vec<CellKey> = Vec::new();
         let mut full = self.all_dirty;
         if !full {
@@ -1589,6 +1594,7 @@ impl Workbook {
         }
         let dirty = order.len() + rows;
         first.append(&mut order);
+        drop(_mark);
         let evaluated = self.run(first);
         self.stats = RecalcStats {
             dirty,
@@ -1773,6 +1779,13 @@ impl Workbook {
             return Ok(0);
         }
         let rows = (hi - lo) as usize + 1;
+        let _t = crate::trace::span(|| {
+            format!(
+                "column {}{}: {rows} rows",
+                crate::addr::col_name(col),
+                if prog.chain { " (top-down)" } else { "" }
+            )
+        });
         let mut spans_used = bulk::blocks(lo as usize, hi as usize);
         let results: Result<Vec<bulk::Block>, bulk::Bail> = {
             let cols = prog
@@ -1860,6 +1873,7 @@ impl Workbook {
         if pending.is_empty() {
             return;
         }
+        let _t = crate::trace::span(|| "write results into cells".to_string());
         let mut sheets: Vec<usize> = pending.iter().map(|u| u.si).collect();
         sheets.sort_unstable();
         sheets.dedup();
@@ -1990,6 +2004,7 @@ impl Workbook {
                     // A single formula reads cells: put the groups' results there first.
                     self.flush();
                     evaluated += 1;
+                    let _t = crate::trace::span(|| "single formulas".to_string());
                     let (value, mut blocked, array) = self.eval_cell(key);
                     blocked.retain(|b| self.is_dirty(*b));
                     if blocked.is_empty() {

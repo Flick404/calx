@@ -37,6 +37,7 @@ pub mod parser;
 mod pool;
 pub mod sheet;
 pub mod style;
+pub mod trace;
 pub mod util;
 pub mod value;
 pub mod workbook;

@@ -21,15 +21,7 @@ macro_rules! unary {
     };
 }
 
-/// Rounds away the noise beyond fifteen significant digits, so that
-/// `1.15 * 100` counts as 115 and not 114.99999999999999.
-pub(crate) fn snap15(x: f64) -> f64 {
-    if x == 0.0 || !x.is_finite() {
-        x
-    } else {
-        format!("{x:.14e}").parse().unwrap_or(x)
-    }
-}
+pub(crate) use crate::util::snap15;
 
 fn sum(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let mut s = 0.0;

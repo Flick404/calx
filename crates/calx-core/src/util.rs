@@ -92,3 +92,13 @@ pub fn cmp_text(a: &str, b: &str) -> std::cmp::Ordering {
 pub fn eq_text(a: &str, b: &str) -> bool {
     a == b || cmp_text(a, b) == std::cmp::Ordering::Equal
 }
+
+/// Rounds away the noise beyond fifteen significant digits, so that
+/// `1.15 * 100` counts as 115 and not 114.99999999999999.
+pub fn snap15(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        x
+    } else {
+        format!("{x:.14e}").parse().unwrap_or(x)
+    }
+}

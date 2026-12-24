@@ -1,0 +1,15 @@
+[package]
+name = "calx-io"
+description = "Reads and writes .xlsx and .csv files for calx-core workbooks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+calx-core = { path = "../calx-core", version = "0.1.0" }
+quick-xml = "0.43"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }

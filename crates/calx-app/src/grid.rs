@@ -1370,7 +1370,7 @@ impl CalxApp {
         );
         let total = (used_rows.max(self.top + self.visible_rows) + 30) as f32;
         let visible = self.visible_rows as f32;
-        let thumb_len = (track.height() * visible / total).clamp(28.0, track.height());
+        let thumb_len = thumb_length(track.height(), visible, total);
         let travel = (track.height() - thumb_len).max(1.0);
         let max_top = (total - visible).max(1.0);
         let thumb_at = track.top() + travel * (self.top as f32 / max_top).min(1.0);
@@ -1402,7 +1402,7 @@ impl CalxApp {
         );
         let total = (used_cols.max(self.left + self.visible_cols) + 10) as f32;
         let visible = self.visible_cols as f32;
-        let thumb_len = (track.width() * visible / total).clamp(28.0, track.width());
+        let thumb_len = thumb_length(track.width(), visible, total);
         let travel = (track.width() - thumb_len).max(1.0);
         let max_left = (total - visible).max(1.0);
         let thumb_at = track.left() + travel * (self.left as f32 / max_left).min(1.0);
@@ -1441,5 +1441,28 @@ impl CalxApp {
             0,
             p.header,
         );
+    }
+}
+
+/// How long a scrollbar's thumb is: its share of the track, but no shorter
+/// than a comfortable grip and never longer than the track. The track has
+/// no length at all while a window is still being laid out (a page opened
+/// in a background tab, say), which a plain `clamp` does not survive.
+fn thumb_length(track: f32, visible: f32, total: f32) -> f32 {
+    let track = track.max(0.0);
+    (track * visible / total.max(1.0)).max(28.0).min(track)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thumb_length;
+
+    #[test]
+    fn a_thumb_fits_whatever_track_there_is() {
+        assert_eq!(thumb_length(400.0, 20.0, 100.0), 80.0);
+        assert_eq!(thumb_length(400.0, 1.0, 1000.0), 28.0);
+        assert_eq!(thumb_length(10.0, 20.0, 100.0), 10.0);
+        assert_eq!(thumb_length(0.0, 20.0, 100.0), 0.0);
+        assert_eq!(thumb_length(-30.0, 20.0, 100.0), 0.0);
     }
 }

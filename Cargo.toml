@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["crates/calx-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Flick404/calx"
+homepage = "https://flick404.github.io/calx/"
+keywords = ["spreadsheet", "xlsx", "formula", "excel", "egui"]
+categories = ["mathematics", "parser-implementations", "gui"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# The web build is served over the network, so favour size there.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 2

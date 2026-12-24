@@ -1,0 +1,12 @@
+[package]
+name = "calx-core"
+description = "Spreadsheet calculation engine: formula parser, evaluator, dependency tracking and number formats. No dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]

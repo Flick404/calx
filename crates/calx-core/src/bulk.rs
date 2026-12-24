@@ -1150,50 +1150,73 @@ pub(crate) fn compute_block(run: &Run, first: usize, n: usize) -> Result<Block, 
     Ok(finish(regs.swap_remove(prog.result), n))
 }
 
-/// Results of a chain so far: numbers for as long as they are all numbers.
-enum Results {
-    Num(Vec<f64>),
-    Any(Vec<Value>),
-}
-
-impl Results {
-    fn get(&self, i: usize) -> Value {
-        match self {
-            Results::Num(v) => Value::Number(v[i]),
-            Results::Any(v) => v[i].clone(),
-        }
-    }
-
-    fn push(&mut self, v: Value) {
-        match (&mut *self, v) {
-            (Results::Num(xs), Value::Number(x)) => xs.push(x),
-            (Results::Any(vs), v) => vs.push(v),
-            (Results::Num(xs), v) => {
-                let mut all: Vec<Value> = xs.iter().map(|x| Value::Number(*x)).collect();
-                all.push(v);
-                *self = Results::Any(all);
+/// Puts the results for a block of rows into their cells and, where the
+/// column has a mirror, into the mirror's numbers and kinds for these rows.
+/// Returns whether they were all numbers: a mirror is only kept up in bulk
+/// for numbers.
+pub(crate) fn write_block(
+    block: Block,
+    cells: &mut [Value],
+    mirror: Option<(&mut [f64], &mut [u8])>,
+) -> bool {
+    match block {
+        Block::Num(v) => {
+            for (cell, x) in cells.iter_mut().zip(&v) {
+                // A cell that already shows the number is left alone.
+                if !matches!(cell, Value::Number(old) if old.to_bits() == x.to_bits()) {
+                    *cell = Value::Number(*x);
+                }
             }
+            if let Some((nums, kinds)) = mirror {
+                nums.copy_from_slice(&v);
+                kinds.fill(column::NUM);
+            }
+            true
+        }
+        Block::Any(v) => {
+            let all_numbers = v.iter().all(Value::is_number);
+            if let (Some((nums, kinds)), true) = (mirror, all_numbers) {
+                for (slot, x) in nums.iter_mut().zip(&v) {
+                    *slot = x.as_number().unwrap_or(0.0);
+                }
+                kinds.fill(column::NUM);
+            }
+            for (cell, x) in cells.iter_mut().zip(v) {
+                *cell = x;
+            }
+            all_numbers
+        }
+        Block::Text(t) => {
+            for (i, cell) in cells.iter_mut().enumerate().take(t.len()) {
+                let s = t.get(i);
+                // Text that did not change keeps the string it has.
+                if !matches!(&*cell, Value::Text(old) if **old == *s) {
+                    *cell = Value::text(s);
+                }
+            }
+            false
         }
     }
 }
 
 /// Works out rows `lo..=hi` of a group that reads its own earlier rows,
-/// from the top down. The parts of the formula that do not depend on the
-/// column itself are still worked out a block at a time.
-pub(crate) fn compute_chain(run: &Run, lo: usize, hi: usize) -> Result<Vec<Block>, Bail> {
+/// from the top down, writing each result into the column (`values`) and
+/// its mirror (`own`) as it goes, since the next row may read it. The
+/// parts of the formula that do not depend on the column itself are still
+/// worked out a block at a time. The caller brings the mirror's counts up
+/// to date afterwards with `Column::recount`.
+pub(crate) fn compute_chain(
+    run: &Run,
+    lo: usize,
+    hi: usize,
+    own: &mut Column,
+    values: &mut [Value],
+) -> Result<(), Bail> {
     let prog = run.prog;
-    let own = prog
-        .sources
-        .iter()
-        .position(|s| s.sheet == run.sheet && s.col == run.col)
-        .map(|i| &*run.cols[i])
-        .ok_or(Bail)?;
-    let mut results = Results::Num(Vec::with_capacity(hi - lo + 1));
     let mut ctx = EvalCtx::new(run.wb, run.sheet, lo as u32, run.col);
     let mut ops: Vec<Operand> = Vec::new();
     let mut scratch: Vec<Value> = vec![Value::Empty; prog.ops.len()];
-    let spans = blocks(lo, hi);
-    for &(first, n) in &spans {
+    for (first, n) in blocks(lo, hi) {
         let mut regs: Vec<Reg> = Vec::with_capacity(prog.ops.len());
         for (k, op) in prog.ops.iter().enumerate() {
             let reg = if prog.on_self[k] {
@@ -1207,28 +1230,27 @@ pub(crate) fn compute_chain(run: &Run, lo: usize, hi: usize) -> Result<Vec<Block
         // `above ± x` over plain numbers: a running total.
         if let Some((op, x, above_left)) = prog.running {
             if let Some(xs) = regs[x].nums(n) {
-                let above = if first > lo {
-                    results.get(first - lo - 1)
-                } else if first > 0 {
-                    own.value(first - 1)
-                } else {
-                    Value::Empty
-                };
-                let start = match above {
-                    Value::Number(a) => Some(a),
-                    Value::Empty => Some(0.0),
+                let start = match first.checked_sub(1).map(|r| own.kind(r)) {
+                    Some(column::NUM) => Some(own.nums[first - 1]),
+                    Some(column::EMPTY) | None => Some(0.0),
                     _ => None,
                 };
-                if let (Some(mut acc), Results::Num(out)) = (start, &mut results) {
+                if let Some(mut acc) = start {
                     if let (BinOp::Add, Nums::Slice(vs)) = (op, &xs) {
                         // The common case, kept tight: a column added up.
-                        for &v in vs.iter() {
-                            let r = snap(acc + v, acc, v);
+                        let out = &mut own.nums[first..first + n];
+                        let cells = &mut values[first..first + n];
+                        for ((v, slot), cell) in vs.iter().zip(out.iter_mut()).zip(cells.iter_mut())
+                        {
+                            let r = snap(acc + v, acc, *v);
                             if !r.is_finite() {
                                 break;
                             }
                             acc = r;
-                            out.push(r);
+                            *slot = r;
+                            if !matches!(cell, Value::Number(old) if old.to_bits() == r.to_bits()) {
+                                *cell = Value::Number(r);
+                            }
                             i += 1;
                         }
                     }
@@ -1244,9 +1266,15 @@ pub(crate) fn compute_chain(run: &Run, lo: usize, hi: usize) -> Result<Vec<Block
                             break;
                         }
                         acc = r;
-                        out.push(r);
+                        let row = first + i;
+                        own.nums[row] = r;
+                        let cell = &mut values[row];
+                        if !matches!(cell, Value::Number(old) if old.to_bits() == r.to_bits()) {
+                            *cell = Value::Number(r);
+                        }
                         i += 1;
                     }
+                    own.kinds[first..first + i].fill(column::NUM);
                 }
             }
         }
@@ -1268,9 +1296,7 @@ pub(crate) fn compute_chain(run: &Run, lo: usize, hi: usize) -> Result<Vec<Block
                 let v = match op {
                     Op::Source(s) => {
                         let at = row as i64 + prog.sources[*s].drow as i64;
-                        if at >= lo as i64 {
-                            results.get(at as usize - lo)
-                        } else if at >= 0 {
+                        if at >= 0 {
                             own.value(at as usize)
                         } else {
                             Value::Empty
@@ -1313,28 +1339,13 @@ pub(crate) fn compute_chain(run: &Run, lo: usize, hi: usize) -> Result<Vec<Block
                 };
                 scratch[k] = v;
             }
-            results.push(settle(scratch[prog.result].clone()));
+            let v = settle(scratch[prog.result].clone());
+            own.set(row, &v);
+            values[row] = v;
             i += 1;
         }
     }
-    // Hand the results back in the same blocks.
-    let mut out = Vec::with_capacity(spans.len());
-    match results {
-        Results::Num(v) => {
-            let mut at = 0;
-            for &(_, n) in &spans {
-                out.push(Block::Num(v[at..at + n].to_vec()));
-                at += n;
-            }
-        }
-        Results::Any(v) => {
-            let mut it = v.into_iter();
-            for &(_, n) in &spans {
-                out.push(Block::Any(it.by_ref().take(n).collect()));
-            }
-        }
-    }
-    Ok(out)
+    Ok(())
 }
 
 // ---- the groups of a sheet ----------------------------------------------------

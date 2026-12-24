@@ -763,6 +763,20 @@ fn scale10(m: u64, p: i32) -> Option<f64> {
 /// A positive number rounded half up at `decimals` places of its
 /// fifteen-digit form. `None` for the rare sizes the quick way does not cover.
 fn round_at(a: f64, decimals: usize) -> Option<f64> {
+    // Well away from a tie, the digits past the fifteenth cannot change
+    // which way the number rounds, and neither can the rounding of this
+    // one multiplication.
+    if decimals <= 8 {
+        let scaled = a * POW10[decimals];
+        if scaled < 1e8 {
+            let whole = scaled.floor();
+            let part = scaled - whole;
+            if (part - 0.5).abs() > 1e-6 {
+                let up = if part > 0.5 { 1.0 } else { 0.0 };
+                return Some((whole + up) / POW10[decimals]);
+            }
+        }
+    }
     let (m, e) = digits15(a);
     if m == 0 {
         return None;
@@ -873,6 +887,9 @@ pub fn push_number(out: &mut String, n: f64) {
         push_whole(out, n as i64);
         return;
     }
+    if push_short_decimal(out, n) {
+        return;
+    }
     let (m, e) = digits15(n.abs());
     if m != 0 && (-40..40).contains(&e) {
         let mut digits = [0u8; 15];
@@ -925,6 +942,44 @@ pub fn push_number(out: &mut String, n: f64) {
         }
     }
     out.push_str(&number_to_text_slow(n));
+}
+
+/// Appends `n` if it is a decimal with one to four places, such as 12.5,
+/// 0.07 or -1234.5678: the commonest numbers there are after the whole
+/// ones. Such a number is the double nearest to a short decimal, and that
+/// decimal is its text.
+fn push_short_decimal(out: &mut String, n: f64) -> bool {
+    let a = n.abs();
+    if !(1e-4..1e10).contains(&a) {
+        return false;
+    }
+    for (places, scale) in POW10.iter().enumerate().take(5).skip(1) {
+        // The number without its point, if it has just this many places.
+        let whole = (a * scale).round();
+        if whole / scale != a {
+            continue;
+        }
+        let mut digits = [b'0'; 20];
+        let mut at = digits.len();
+        let mut rest = whole as u64;
+        let mut count = 0;
+        while rest > 0 || count <= places {
+            at -= 1;
+            digits[at] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            count += 1;
+        }
+        let point = digits.len() - places;
+        if n < 0.0 {
+            out.push('-');
+        }
+        // Only ASCII digits were written.
+        out.push_str(std::str::from_utf8(&digits[at..point]).unwrap_or("0"));
+        out.push('.');
+        out.push_str(std::str::from_utf8(&digits[point..]).unwrap_or("0"));
+        return true;
+    }
+    false
 }
 
 /// A whole number in decimal.

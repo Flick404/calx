@@ -1759,57 +1759,154 @@ impl Workbook {
                 if prog.chain { " (top-down)" } else { "" }
             )
         });
-        let mut spans_used = bulk::blocks(lo as usize, hi as usize);
-        let results: Result<Vec<bulk::Block>, bulk::Bail> = {
-            let cols = prog
-                .sources
+        let mirrors = |wb: &Workbook| -> Vec<Arc<crate::column::Column>> {
+            prog.sources
                 .iter()
-                .map(|s| match self.sheet_by_id(s.sheet) {
-                    Some(sheet) => sheet.column(s.col),
-                    None => Arc::new(crate::column::Column::default()),
+                .map(|s| match wb.sheet_by_id(s.sheet) {
+                    // A group's own column is read from the mirror it is writing.
+                    Some(sheet) if !(s.sheet == sid && s.col == col) => sheet.column(s.col),
+                    _ => Arc::new(crate::column::Column::default()),
                 })
-                .collect();
+                .collect()
+        };
+        let (lo_u, hi_u) = (lo as usize, hi as usize);
+
+        if prog.chain || !prog.reads_cells {
+            // The column's values and its mirror are taken out of the sheet
+            // for the run: the rest of the workbook is then only read, and
+            // each core fills its own stretch of both.
+            let mut values = std::mem::take(&mut self.sheets[si].cols[col as usize].values);
+            let mut mirror = self.sheets[si].take_column(col);
+            if prog.chain && mirror.is_none() {
+                // A chain reads its earlier rows from the mirror it writes.
+                mirror = Some(crate::column::Column::of(&values));
+            }
+            if let Some(m) = mirror.as_mut() {
+                m.reserve_rows(hi_u + 1);
+            }
+            let cols = mirrors(self);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || -> Result<bool, bulk::Bail> {
+                    let run = bulk::Run {
+                        wb: self,
+                        prog: &prog,
+                        sheet: sid,
+                        col,
+                        cols,
+                        fixed,
+                    };
+                    if prog.chain {
+                        let own = mirror.as_mut().ok_or(bulk::Bail)?;
+                        bulk::compute_chain(&run, lo_u, hi_u, own, &mut values)?;
+                        return Ok(true);
+                    }
+                    let spans = bulk::blocks(lo_u, hi_u);
+                    let mut slots: Vec<Option<Result<bool, bulk::Bail>>> =
+                        (0..spans.len()).map(|_| None).collect();
+                    let mut cells = &mut values[lo_u..=hi_u];
+                    let mut parts = mirror
+                        .as_mut()
+                        .map(|m| (&mut m.nums[lo_u..=hi_u], &mut m.kinds[lo_u..=hi_u]));
+                    type Piece<'p> = (
+                        &'p mut Option<Result<bool, bulk::Bail>>,
+                        usize,
+                        &'p mut [Value],
+                        Option<(&'p mut [f64], &'p mut [u8])>,
+                    );
+                    let mut items: Vec<Piece<'_>> = Vec::with_capacity(spans.len());
+                    for (slot, &(first, n)) in slots.iter_mut().zip(&spans) {
+                        let (c, c_rest) = cells.split_at_mut(n);
+                        cells = c_rest;
+                        let mine = parts.take().map(|(x, k)| {
+                            let (x, x_rest) = x.split_at_mut(n);
+                            let (k, k_rest) = k.split_at_mut(n);
+                            parts = Some((x_rest, k_rest));
+                            (x, k)
+                        });
+                        items.push((slot, first, c, mine));
+                    }
+                    let work = |(slot, first, cells, mirror): Piece<'_>| {
+                        *slot = Some(
+                            bulk::compute_block(&run, first, cells.len())
+                                .map(|block| bulk::write_block(block, cells, mirror)),
+                        );
+                    };
+                    if rows >= PARALLEL_ROWS {
+                        crate::pool::for_each(items, work);
+                    } else {
+                        items.into_iter().for_each(work);
+                    }
+                    let mut all_numbers = true;
+                    for slot in slots {
+                        all_numbers &= slot.unwrap_or(Err(bulk::Bail))?;
+                    }
+                    Ok(all_numbers)
+                },
+            ));
+            self.sheets[si].cols[col as usize].values = values;
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(panic) => std::panic::resume_unwind(panic),
+            };
+            return match outcome {
+                Ok(numbers) => {
+                    // A chain keeps its mirror up row by row; otherwise only
+                    // a column of numbers has been mirrored.
+                    if let Some(mut m) = mirror {
+                        if prog.chain || numbers {
+                            m.recount(lo_u, hi_u);
+                            self.sheets[si].set_column(col, m);
+                        }
+                    }
+                    self.sheets[si].groups.settle(g);
+                    Ok(rows)
+                }
+                Err(bulk::Bail) => {
+                    self.dissolve_group(si, g, order);
+                    Ok(0)
+                }
+            };
+        }
+
+        // The program hands references to functions, which follow them to
+        // the cells: the column stays where it is and the results are
+        // written once the run is over.
+        let share = rows
+            .div_ceil(4 * crate::pool::width())
+            .next_power_of_two()
+            .min(crate::column::BLOCK);
+        let spans = if prog.heavy {
+            bulk::pieces(lo_u, hi_u, share)
+        } else {
+            bulk::blocks(lo_u, hi_u)
+        };
+        let results: Result<Vec<bulk::Block>, bulk::Bail> = {
             let run = bulk::Run {
                 wb: self,
                 prog: &prog,
                 sheet: sid,
                 col,
-                cols,
+                cols: mirrors(self),
                 fixed,
             };
-            if prog.chain {
-                bulk::compute_chain(&run, lo as usize, hi as usize)
+            let mut slots: Vec<Option<Result<bulk::Block, bulk::Bail>>> =
+                (0..spans.len()).map(|_| None).collect();
+            let work = |(slot, (first, n)): (
+                &mut Option<Result<bulk::Block, bulk::Bail>>,
+                (usize, usize),
+            )| {
+                *slot = Some(bulk::compute_block(&run, first, n));
+            };
+            let items: Vec<_> = slots.iter_mut().zip(spans.iter().copied()).collect();
+            if rows >= PARALLEL_ROWS || (prog.heavy && rows >= 16) {
+                crate::pool::for_each(items, work);
             } else {
-                // Rows that each do a lot of work are handed out a few at a time.
-                let share = rows
-                    .div_ceil(4 * crate::pool::width())
-                    .next_power_of_two()
-                    .min(crate::column::BLOCK);
-                let spans = if prog.heavy {
-                    bulk::pieces(lo as usize, hi as usize, share)
-                } else {
-                    bulk::blocks(lo as usize, hi as usize)
-                };
-                spans_used = spans.clone();
-                let mut slots: Vec<Option<Result<bulk::Block, bulk::Bail>>> =
-                    (0..spans.len()).map(|_| None).collect();
-                let work = |(slot, (first, n)): (
-                    &mut Option<Result<bulk::Block, bulk::Bail>>,
-                    (usize, usize),
-                )| {
-                    *slot = Some(bulk::compute_block(&run, first, n));
-                };
-                let items: Vec<_> = slots.iter_mut().zip(spans.iter().copied()).collect();
-                if rows >= PARALLEL_ROWS || (prog.heavy && rows >= 16) {
-                    crate::pool::for_each(items, work);
-                } else {
-                    items.into_iter().for_each(work);
-                }
-                slots
-                    .into_iter()
-                    .map(|s| s.unwrap_or(Err(bulk::Bail)))
-                    .collect()
+                items.into_iter().for_each(work);
             }
+            slots
+                .into_iter()
+                .map(|s| s.unwrap_or(Err(bulk::Bail)))
+                .collect()
         };
         let Ok(blocks) = results else {
             self.dissolve_group(si, g, order);
@@ -1819,8 +1916,8 @@ impl Workbook {
         let sheet = &mut self.sheets[si];
         if let Some(mut mirror) = sheet.take_column(col) {
             if blocks.iter().all(|b| matches!(b, bulk::Block::Num(_))) {
-                mirror.reserve_rows(hi as usize + 1);
-                for (&(first, _), b) in spans_used.iter().zip(&blocks) {
+                mirror.reserve_rows(hi_u + 1);
+                for (&(first, _), b) in spans.iter().zip(&blocks) {
                     if let bulk::Block::Num(v) = b {
                         mirror.set_numbers(first, v);
                     }
@@ -1833,7 +1930,7 @@ impl Workbook {
         self.unstored.push(Unstored {
             si,
             col,
-            spans: spans_used,
+            spans,
             blocks,
         });
         Ok(rows)

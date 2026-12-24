@@ -256,6 +256,19 @@ impl Column {
         }
     }
 
+    /// Brings the per-block counts up to date after the numbers and kinds
+    /// of rows `first..=last` were written directly.
+    pub fn recount(&mut self, first: usize, last: usize) {
+        self.forget_search();
+        for b in first / BLOCK..=last / BLOCK {
+            let lo = b * BLOCK;
+            let hi = ((b + 1) * BLOCK).min(self.kinds.len());
+            if lo < hi {
+                self.odd[b] = self.kinds[lo..hi].iter().filter(|k| **k != NUM).count() as u32;
+            }
+        }
+    }
+
     /// Makes the column at least `len` rows long.
     pub fn reserve_rows(&mut self, len: usize) {
         if len > self.kinds.len() {

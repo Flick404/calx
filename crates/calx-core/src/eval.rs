@@ -212,13 +212,31 @@ pub struct EvalCtx<'a> {
     pub row: u32,
     pub col: u32,
     pub(crate) blocked: RefCell<Vec<CellKey>>,
+    /// Set when the formula worked on a range or array element by element.
+    pub(crate) array_used: std::cell::Cell<bool>,
     locals: Vec<(Arc<str>, Operand)>,
     depth: u32,
 }
 
 impl<'a> EvalCtx<'a> {
     pub fn new(wb: &'a Workbook, sheet: SheetId, row: u32, col: u32) -> EvalCtx<'a> {
-        EvalCtx { wb, sheet, row, col, blocked: RefCell::new(Vec::new()), locals: Vec::new(), depth: 0 }
+        EvalCtx {
+            wb,
+            sheet,
+            row,
+            col,
+            blocked: RefCell::new(Vec::new()),
+            array_used: std::cell::Cell::new(false),
+            locals: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    /// Records that the formula treated a range or array element by
+    /// element. File writers use this to mark the formula as an array
+    /// formula, so that other programs evaluate it the same way.
+    pub fn note_array(&self) {
+        self.array_used.set(true);
     }
 
     // ---- reading cells -------------------------------------------------
@@ -598,6 +616,7 @@ impl<'a> EvalCtx<'a> {
     pub fn map_scalar(&self, op: Operand, f: &dyn Fn(&Value) -> Value) -> Operand {
         match self.to_value(op) {
             Value::Array(a) => {
+                self.note_array();
                 let data = a.values().iter().map(f).collect();
                 Operand::Val(Value::Array(Arc::new(Array::new(a.rows(), a.cols(), data))))
             }
@@ -611,6 +630,7 @@ impl<'a> EvalCtx<'a> {
         let b = self.to_value(r);
         match (&a, &b) {
             (Value::Array(_), _) | (_, Value::Array(_)) => {
+                self.note_array();
                 let (ra, ca) = shape(&a);
                 let (rb, cb) = shape(&b);
                 let rows = ra.max(rb);
@@ -678,6 +698,7 @@ impl<'a> EvalCtx<'a> {
     }
 
     fn lift(&mut self, spec: &'static FuncSpec, f: EagerFn, ops: Vec<Operand>) -> FnResult {
+        self.note_array();
         let mut arrays: Vec<Option<Arc<Array>>> = Vec::with_capacity(ops.len());
         let (mut rows, mut cols) = (1usize, 1usize);
         for (i, op) in ops.iter().enumerate() {
@@ -730,7 +751,12 @@ impl<'a> EvalCtx<'a> {
         };
         match v {
             Value::Array(a) if a.len() == 1 => a.get(0, 0).clone(),
-            v => v,
+            v => {
+                if matches!(v, Value::Array(_)) {
+                    self.note_array();
+                }
+                v
+            }
         }
     }
 }

@@ -28,12 +28,22 @@ pub struct Formula {
     pub(crate) spill: Option<(u32, u32)>,
     /// The block an array result wanted but found occupied.
     pub(crate) watch: Option<Area>,
+    /// Whether the last evaluation worked on ranges element by element.
+    pub(crate) array: bool,
 }
 
 impl Formula {
     /// The size of the block this formula spills into, if it returns an array.
     pub fn spill_size(&self) -> Option<(u32, u32)> {
         self.spill
+    }
+
+    /// True when the formula's last evaluation treated a range or array
+    /// element by element (`=SUM(A1:A9*2)`, `=SUM(LEN(A1:A9))`), or
+    /// returned an array. Such formulas are array formulas in file formats
+    /// that make the distinction.
+    pub fn uses_arrays(&self) -> bool {
+        self.array || self.spill.is_some()
     }
 }
 

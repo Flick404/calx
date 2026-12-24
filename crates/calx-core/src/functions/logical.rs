@@ -45,6 +45,7 @@ fn if_(c: &mut EvalCtx, a: &[Expr]) -> FnResult {
     match cond {
         Value::Array(conds) => {
             // An array condition picks element by element.
+            c.note_array();
             let yes = a.get(1).map(|e| {
                 let op = branch(c, e);
                 c.to_value(op)
@@ -118,6 +119,7 @@ fn if_error_like(c: &mut EvalCtx, a: &[Expr], is_hit: fn(&Value) -> bool) -> FnR
     let v = c.to_value(first);
     match v {
         Value::Array(arr) => {
+            c.note_array();
             if !arr.values().iter().any(is_hit) {
                 return Ok(Operand::Val(Value::Array(arr)));
             }

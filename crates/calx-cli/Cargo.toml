@@ -1,0 +1,18 @@
+[package]
+name = "calx-cli"
+description = "Command-line companion to Calx: evaluate formulas, recalculate, convert and verify spreadsheet files."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "calx-cli"
+path = "src/main.rs"
+
+[dependencies]
+calx-core = { path = "../calx-core", version = "0.1.0" }
+calx-io = { path = "../calx-io", version = "0.1.0" }

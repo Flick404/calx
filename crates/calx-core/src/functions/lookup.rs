@@ -436,6 +436,7 @@ fn row(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
             if area.rows() == 1 {
                 num(area.r1 as f64 + 1.0)
             } else {
+                c.note_array();
                 sequence_of(area.rows().min(MAX_ROWS), area.r1, true)
             }
         }
@@ -450,6 +451,7 @@ fn column(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
             if area.cols() == 1 {
                 num(area.c1 as f64 + 1.0)
             } else {
+                c.note_array();
                 sequence_of(area.cols(), area.c1, false)
             }
         }

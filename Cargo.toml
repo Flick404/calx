@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/calx-core", "crates/calx-io"]
+members = ["crates/calx-core", "crates/calx-io", "crates/calx-cli"]
 
 [workspace.package]
 version = "0.1.0"

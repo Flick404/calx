@@ -735,7 +735,8 @@ impl Workbook {
                         self.volatile.insert(key);
                     }
                     let c = self.sheets[si].cell_or_create(row, col);
-                    c.formula = Some(Box::new(Formula { expr, precedents, volatile, spill: None, watch: None }));
+                    c.formula =
+                        Some(Box::new(Formula { expr, precedents, volatile, spill: None, watch: None, array: false }));
                 }
             }
             self.seeds.push(key);
@@ -1029,15 +1030,16 @@ impl Workbook {
         self.stats
     }
 
-    fn eval_cell(&self, key: CellKey) -> (Value, Vec<CellKey>) {
+    fn eval_cell(&self, key: CellKey) -> (Value, Vec<CellKey>, bool) {
         let (sid, row, col) = key;
         let Some(expr) = self.cell_at(key).and_then(|c| c.formula.as_ref()).map(|f| &f.expr) else {
-            return (Value::Empty, Vec::new());
+            return (Value::Empty, Vec::new(), false);
         };
         let mut ctx = EvalCtx::new(self, sid, row, col);
         let op = ctx.eval(expr);
         let value = ctx.finish(op);
-        (value, ctx.blocked.into_inner())
+        let array = ctx.array_used.get();
+        (value, ctx.blocked.into_inner(), array)
     }
 
     fn run(&mut self, mut order: Vec<CellKey>) -> usize {
@@ -1061,10 +1063,13 @@ impl Workbook {
                 if evaluated > limit {
                     break 'outer;
                 }
-                let (value, mut blocked) = self.eval_cell(key);
+                let (value, mut blocked, array) = self.eval_cell(key);
                 blocked.retain(|b| self.is_dirty(*b));
                 if blocked.is_empty() {
                     stack.pop();
+                    if let Some(f) = self.cell_at_mut(key).and_then(|c| c.formula.as_mut()) {
+                        f.array = array;
+                    }
                     self.store(key, value, &mut order);
                     continue;
                 }

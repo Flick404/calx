@@ -414,7 +414,7 @@ fn dollar(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     }
     let body = fixed_text(x.abs(), decimals as i32, true);
     let negative = round_half_away(x, decimals as i32) < 0.0;
-    text(if negative { format!("-${body}") } else { format!("${body}") })
+    text(if negative { format!("(${body})") } else { format!("${body}") })
 }
 
 /// Character offsets of every occurrence of `needle` in `hay`.

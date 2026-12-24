@@ -1,0 +1,8 @@
+# Formulas where Calx deliberately answers differently from the reference program.
+# formula<TAB>why
+=1234567890123456&""	Calx keeps whole numbers up to 2^53 exact; the reference keeps fifteen digits.
+=2^52&""	Calx keeps whole numbers up to 2^53 exact; the reference keeps fifteen digits.
+=123456789.123456789&""	The reference drops the digits of a typed number beyond the fifteenth before using it; Calx reads them all.
+=IRR({-100,-50,10})	Calx finds the rate (about -84.7%); the reference's search gives up with #NUM!.
+=XIRR({-10000,2750,4250,3250,2750},{39448,39508,39751,39859,39904})	Calx solves to full precision; the reference stops about 1e-8 short.
+=XIRR({-10000,2750,4250,3250,2750},{39448,39508,39751,39859,39904},0.1)	Calx solves to full precision; the reference stops about 1e-8 short.

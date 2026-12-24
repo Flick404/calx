@@ -13,6 +13,7 @@
 //! # a comment
 //! @D!A1 := 3           a fixture cell: sheet!cell, then what to type into it
 //! =SUM(D!A1:A10)       a formula; formulas go down column A of sheet "T"
+//! ~=AND("x",TRUE)      the same, but entered as an ordinary (non-array) formula
 //! ```
 
 use calx_core::{parse_cell, Value, Workbook};
@@ -75,7 +76,9 @@ fn main() {
             wb.set_input(index, r, c, input).expect("bad fixture input");
             fixtures.push((sheet.to_string(), cell.to_string(), index, r, c));
         } else {
-            let ok = wb.set_input(0, row, 0, line).is_ok();
+            // A leading `~` asks the reference program to treat the formula
+            // as an ordinary one rather than an array formula.
+            let ok = wb.set_input(0, row, 0, line.trim_start_matches('~')).is_ok();
             formulas.push((row, line.to_string(), ok));
             row += 1;
         }

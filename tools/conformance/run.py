@@ -53,8 +53,11 @@ def run_calx():
     env = dict(os.environ)
     cargo_bin = os.path.join(os.path.expanduser("~"), ".cargo", "bin")
     env["PATH"] = cargo_bin + os.pathsep + env.get("PATH", "")
+    cargo = os.path.join(cargo_bin, "cargo.exe" if os.name == "nt" else "cargo")
+    if not os.path.exists(cargo):
+        cargo = "cargo"
     out = subprocess.run(
-        ["cargo", "run", "-q", "--release", "-p", "calx-core", "--example", "dump", "--", CORPUS],
+        [cargo, "run", "-q", "--release", "-p", "calx-core", "--example", "dump", "--", CORPUS],
         cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8",
     )
     if out.returncode != 0:
@@ -82,7 +85,10 @@ def write_workbook(path, fixtures, formulas):
             cell.number_format = fx["fmt"]
     for f in formulas:
         ref = "A%d" % f["row"]
-        ws[ref] = ArrayFormula(ref, "=" + f["xlsx"])
+        if f["src"].startswith("~"):
+            ws[ref] = "=" + f["xlsx"]
+        else:
+            ws[ref] = ArrayFormula(ref, "=" + f["xlsx"])
     wb.save(path)
 
 

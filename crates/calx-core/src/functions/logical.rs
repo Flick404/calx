@@ -241,6 +241,15 @@ fn truths(c: &EvalCtx, a: &[Operand]) -> Result<Vec<bool>, ErrorKind> {
                 }
             }
             Operand::Val(Value::Empty) => {}
+            // Text typed straight into the call counts only when it spells
+            // TRUE or FALSE; any other text is passed over.
+            Operand::Val(Value::Text(s)) => {
+                if s.eq_ignore_ascii_case("true") {
+                    out.push(true);
+                } else if s.eq_ignore_ascii_case("false") {
+                    out.push(false);
+                }
+            }
             Operand::Val(v) => out.push(to_bool(v)?),
             Operand::Ref(area) => {
                 let mut err = None;

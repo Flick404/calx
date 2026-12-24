@@ -47,7 +47,7 @@ fn sumsq(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 
 unary!(abs, x => x.abs());
 unary!(sign, x => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 });
-unary!(int, x => x.floor());
+unary!(int, x => snap15(x).floor());
 unary!(sqrt, x => x.sqrt());
 unary!(sqrtpi, x => (x * PI).sqrt());
 unary!(exp, x => x.exp());
@@ -110,14 +110,7 @@ fn atan2(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 }
 
 fn power(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    let (x, y) = (c.num(&a[0])?, c.num(&a[1])?);
-    if x == 0.0 && y == 0.0 {
-        return Err(ErrorKind::Num);
-    }
-    if x == 0.0 && y < 0.0 {
-        return Err(ErrorKind::Div0);
-    }
-    num(x.powf(y))
+    num(crate::eval::power(c.num(&a[0])?, c.num(&a[1])?)?)
 }
 
 fn log(c: &mut EvalCtx, a: &[Operand]) -> FnResult {

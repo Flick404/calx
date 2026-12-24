@@ -798,15 +798,10 @@ pub fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> Value {
                     }
                     x / y
                 }
-                _ => {
-                    if x == 0.0 && y == 0.0 {
-                        return Value::Error(ErrorKind::Num);
-                    }
-                    if x == 0.0 && y < 0.0 {
-                        return Value::Error(ErrorKind::Div0);
-                    }
-                    x.powf(y)
-                }
+                _ => match power(x, y) {
+                    Ok(r) => r,
+                    Err(e) => return Value::Error(e),
+                },
             };
             Value::num(r)
         }
@@ -836,5 +831,31 @@ fn snap(result: f64, x: f64, y: f64) -> f64 {
         0.0
     } else {
         result
+    }
+}
+
+/// `x` raised to `y`. A negative base with a fractional exponent has a
+/// real answer only for odd roots: `(-8)^(1/3)` is -2.
+pub fn power(x: f64, y: f64) -> Result<f64, ErrorKind> {
+    if x == 0.0 && y == 0.0 {
+        return Err(ErrorKind::Num);
+    }
+    if x == 0.0 && y < 0.0 {
+        return Err(ErrorKind::Div0);
+    }
+    let r = if x < 0.0 && y.fract() != 0.0 {
+        let root = (1.0 / y).round();
+        let is_odd_root = (1.0 / y - root).abs() < 1e-9 * root.abs().max(1.0) && (root % 2.0).abs() == 1.0;
+        if !is_odd_root {
+            return Err(ErrorKind::Num);
+        }
+        -(-x).powf(y)
+    } else {
+        x.powf(y)
+    };
+    if r.is_finite() {
+        Ok(r)
+    } else {
+        Err(ErrorKind::Num)
     }
 }

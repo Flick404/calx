@@ -81,10 +81,12 @@ pub fn ymd_to_serial(y: i64, m: i64, d: i64) -> Option<f64> {
     if !(1899..=10_000).contains(&y) {
         return None;
     }
-    let days = days_from_civil(y, m, 1).checked_add(d - 1)?;
-    // 1900-03-01 is day -25508 since 1970; earlier dates sit one lower
-    // because of the phantom leap day.
-    let serial = if days >= -25_508 { days + EPOCH_OFFSET } else { days + EPOCH_OFFSET - 1 };
+    // The first of a month is unambiguous. 1900-03-01 is day -25508 since
+    // 1970; earlier dates sit one lower because of the phantom leap day.
+    let first = days_from_civil(y, m, 1);
+    let first = if first >= -25_508 { first + EPOCH_OFFSET } else { first + EPOCH_OFFSET - 1 };
+    // Adding the day in serial space makes `1900-02-29` serial 60.
+    let serial = first.checked_add(d - 1)?;
     if serial < 0 || serial as f64 > MAX_SERIAL {
         return None;
     }
@@ -156,6 +158,7 @@ mod tests {
     fn serials_match_the_xlsx_date_system() {
         assert_eq!(ymd_to_serial(1900, 1, 1), Some(1.0));
         assert_eq!(ymd_to_serial(1900, 2, 28), Some(59.0));
+        assert_eq!(ymd_to_serial(1900, 2, 29), Some(60.0));
         assert_eq!(ymd_to_serial(1900, 3, 1), Some(61.0));
         assert_eq!(ymd_to_serial(1970, 1, 1), Some(25_569.0));
         assert_eq!(ymd_to_serial(2000, 1, 1), Some(36_526.0));

@@ -657,9 +657,11 @@ fn sci(x: f64, max_decimals: usize) -> String {
     out
 }
 
-/// The text a number takes when a formula turns it into text: up to 15
-/// significant digits, switching to scientific notation for very large
-/// and very small magnitudes.
+/// The text a number takes when a formula turns it into text. Fixed
+/// notation with fifteen significant digits is used when it fits in
+/// twenty characters; otherwise scientific notation with as many digits
+/// as twenty characters allow. Whole numbers a double holds exactly are
+/// always written out in full.
 pub fn number_to_text(n: f64) -> String {
     if n == 0.0 {
         return "0".to_string();
@@ -667,23 +669,21 @@ pub fn number_to_text(n: f64) -> String {
     if !n.is_finite() {
         return "#NUM!".to_string();
     }
+    if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+        return format!("{}", n as i64);
+    }
     let e = exponent_of(n);
-    if !(-9..15).contains(&e) {
-        return sci(n, 14);
+    if (-40..40).contains(&e) {
+        let decimals = (14 - e).max(0) as usize;
+        let (i, f) = fixed_digits(n.abs(), decimals);
+        let f = f.trim_end_matches('0');
+        let body = if f.is_empty() { i } else { format!("{i}.{f}") };
+        if body.len() <= 20 {
+            return if n < 0.0 && body != "0" { format!("-{body}") } else { body };
+        }
     }
-    let decimals = (14 - e).max(0) as usize;
-    let (i, f) = fixed_digits(n.abs(), decimals);
-    let f = f.trim_end_matches('0');
-    let mut out = String::new();
-    if n < 0.0 && (i != "0" || !f.is_empty()) {
-        out.push('-');
-    }
-    out.push_str(&i);
-    if !f.is_empty() {
-        out.push('.');
-        out.push_str(f);
-    }
-    out
+    let exponent_len = if e.abs() >= 100 { 5 } else { 4 };
+    sci(n, (20usize - exponent_len - 2).min(14))
 }
 
 /// The `General` format: at most eleven characters of digits, switching
@@ -702,6 +702,10 @@ pub fn format_general(n: f64) -> String {
     let decimals = if e >= 0 { (9 - e).max(0) as usize } else { 9 };
     let (i, f) = fixed_digits(n.abs(), decimals);
     let f = f.trim_end_matches('0');
+    if i.len() > 11 {
+        // Rounding carried into a twelfth digit: 99999999999.5 shows as 1E+11.
+        return sci(n, 5);
+    }
     if e < -4 {
         // Tiny numbers: use scientific notation when fixed notation drops digits.
         let shown: f64 = format!("{i}.{f}0").parse().unwrap_or(0.0);
@@ -856,6 +860,7 @@ fn render_number(sec: &Section, x: f64, minus: bool) -> String {
         }
     };
 
+    let mut nonzero = x != 0.0;
     if let Some(ea) = exp_at {
         let plus = matches!(toks[ea], Tok::Exp(true));
         let k = int_ph.len().max(1) as i32;
@@ -893,12 +898,14 @@ fn render_number(sec: &Section, x: f64, minus: bool) -> String {
         }
     } else {
         let (int_s, frac_s) = fixed_digits(x, frac_ph.len());
+        // A value that rounds to zero is shown without a minus sign.
+        nonzero = int_s.bytes().chain(frac_s.bytes()).any(|b| b != b'0');
         fill_int(&mut out, &int_s);
         fill_frac(&mut out, &frac_s);
     }
 
     let body: String = out.concat();
-    if minus {
+    if minus && nonzero {
         format!("-{body}")
     } else {
         body
@@ -906,9 +913,16 @@ fn render_number(sec: &Section, x: f64, minus: bool) -> String {
 }
 
 /// Renders a fraction format. Returns `None` when the tokens around the
-/// slash do not form one.
+/// slash do not form one. `?` placeholders keep their width with spaces,
+/// so that fractions line up in a column: the numerator is right-aligned,
+/// the denominator left-aligned, and a whole number leaves blanks where
+/// the fraction would be.
 fn render_fraction(toks: &[Tok], sl: usize, x: f64, out: &mut [String]) -> Option<String> {
     let is_digit = |t: &Tok| matches!(t, Tok::Digit(_));
+    let kind = |k: usize| match toks.get(k) {
+        Some(Tok::Digit(d)) => *d,
+        _ => b'#',
+    };
     // Numerator: the run of placeholders just before the slash.
     let mut ns = sl;
     while ns > 0 && is_digit(&toks[ns - 1]) {
@@ -923,13 +937,15 @@ fn render_fraction(toks: &[Tok], sl: usize, x: f64, out: &mut [String]) -> Optio
         de += 1;
     }
     let mut fixed_den: Option<u64> = None;
-    let mut lit_rest: Option<String> = None;
+    let mut fixed_len = 0usize;
+    let mut lit_rest = String::new();
     if de == sl + 1 {
         if let Some(Tok::Lit(l)) = toks.get(sl + 1) {
             let n: String = l.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !n.is_empty() {
                 fixed_den = n.parse().ok();
-                lit_rest = Some(l[n.len()..].to_string());
+                fixed_len = n.len();
+                lit_rest = l[n.len()..].to_string();
             }
         }
         fixed_den?;
@@ -949,32 +965,52 @@ fn render_fraction(toks: &[Tok], sl: usize, x: f64, out: &mut [String]) -> Optio
         whole += 1.0;
         num = 0;
     }
-    for k in ns..de.max(sl + 1) {
-        out[k].clear();
+    let num_width = sl - ns;
+    let den_width = if fixed_den.is_some() { fixed_len } else { de - sl - 1 };
+    for slot in out.iter_mut().take(de.max(sl + 2).min(toks.len())).skip(ns) {
+        slot.clear();
     }
-    if fixed_den.is_some() {
-        out[sl + 1].clear();
-    }
-    let frac_text = if num == 0 && has_int {
-        String::new()
+    let spaced = kind(ns) == b'?';
+    if num == 0 && has_int {
+        // A whole number: blanks stand in for the fraction.
+        if spaced {
+            out[ns] = " ".repeat(num_width);
+            out[sl] = " ".to_string();
+            if sl + 1 < out.len() {
+                out[sl + 1] = " ".repeat(den_width);
+            }
+        }
     } else {
-        format!("{num}/{den}")
-    };
+        let n = num.to_string();
+        let d = den.to_string();
+        let left = num_width.saturating_sub(n.len());
+        out[ns] = match kind(ns) {
+            b'?' => format!("{}{n}", " ".repeat(left)),
+            b'0' => format!("{}{n}", "0".repeat(left)),
+            _ => n,
+        };
+        out[sl] = "/".to_string();
+        let right = den_width.saturating_sub(d.len());
+        let d = if fixed_den.is_none() && kind(sl + 1) == b'?' { format!("{d}{}", " ".repeat(right)) } else { d };
+        if sl + 1 < out.len() {
+            out[sl + 1] = d;
+        } else {
+            out[sl].push_str(&d);
+        }
+    }
+    if fixed_den.is_some() && sl + 1 < out.len() {
+        out[sl + 1].push_str(&lit_rest);
+    }
     if has_int {
-        let w = whole as u64;
-        let first = int_ph[0];
         for &k in &int_ph {
             out[k].clear();
         }
-        if w != 0 || num == 0 {
-            out[first] = w.to_string();
+        let w = whole as u64;
+        if w != 0 || num == 0 || kind(int_ph[0]) == b'0' {
+            out[int_ph[0]] = w.to_string();
         }
     }
-    out[sl] = frac_text;
-    if let Some(rest) = lit_rest {
-        out[sl + 1] = rest;
-    }
-    Some(out.concat().trim().to_string())
+    Some(out.concat())
 }
 
 /// The closest fraction to `x` (0 ≤ x < 1) with a denominator up to `max_den`.
@@ -1331,6 +1367,7 @@ mod tests {
         assert_eq!(format_general(12345678901.0), "12345678901");
         assert_eq!(format_general(123456789012.0), "1.23457E+11");
         assert_eq!(format_general(1e20), "1E+20");
+        assert_eq!(format_general(99_999_999_999.5), "1E+11");
         assert_eq!(format_general(1.5e-12), "1.5E-12");
         assert_eq!(format_general(100.0), "100");
         assert_eq!(format_general(1.0 / 3.0), "0.333333333");
@@ -1342,10 +1379,12 @@ mod tests {
         assert_eq!(number_to_text(0.1 + 0.2), "0.3");
         assert_eq!(number_to_text(1.0 / 3.0), "0.333333333333333");
         assert_eq!(number_to_text(123456789012345.0), "123456789012345");
-        assert_eq!(number_to_text(1e15), "1E+15");
-        assert_eq!(number_to_text(1234567890123456.0), "1.23456789012346E+15");
+        assert_eq!(number_to_text(1e15), "1000000000000000");
+        assert_eq!(number_to_text(1234567890123456.0), "1234567890123456");
+        assert_eq!(number_to_text(1e20), "1E+20");
+        assert_eq!(number_to_text(1.23456789012345e300), "1.2345678901235E+300");
         assert_eq!(number_to_text(-2.5), "-2.5");
-        assert_eq!(number_to_text(1e-10), "1E-10");
+        assert_eq!(number_to_text(1e-10), "0.0000000001");
         assert_eq!(number_to_text(0.000001), "0.000001");
         assert_eq!(number_to_text(42.0), "42");
     }
@@ -1417,10 +1456,12 @@ mod tests {
 
     #[test]
     fn fractions() {
-        assert_eq!(f(0.5, "# ?/?"), "1/2");
+        assert_eq!(f(0.5, "# ?/?"), " 1/2");
         assert_eq!(f(2.75, "# ?/?"), "2 3/4");
-        assert_eq!(f(3.0, "# ?/?"), "3");
-        assert_eq!(f(0.3125, "# ??/??"), "5/16");
+        assert_eq!(f(3.0, "# ?/?"), "3    ");
+        assert_eq!(f(0.3125, "# ??/??"), "  5/16");
+        assert_eq!(f(0.333, "?/?"), "1/3");
+        assert_eq!(f(-0.004, "0.00"), "0.00");
         assert_eq!(f(1.25, "# ?/8"), "1 2/8");
     }
 

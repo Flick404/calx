@@ -281,7 +281,7 @@ static UNITS: &[(&str, Kind, f64, Prefixes)] = &[
     ("p", Kind::Pressure, 1.0, Metric),
     ("atm", Kind::Pressure, 101325.0, Metric),
     ("at", Kind::Pressure, 101325.0, Metric),
-    ("mmHg", Kind::Pressure, 133.322387415, Metric),
+    ("mmHg", Kind::Pressure, 133.322, Metric),
     ("Torr", Kind::Pressure, 101325.0 / 760.0, PLAIN),
     ("psi", Kind::Pressure, POUND_FORCE / (INCH * INCH), PLAIN),
     ("N", Kind::Force, 1.0, Metric),

@@ -35,7 +35,8 @@ USAGE
         --pause <ms>                     Rest this long before each timed recalculation
   calx-cli --version
 
-Files are read by extension: .xlsx, .xlsm, .csv, .tsv, .txt.";
+Files are read by extension: .xlsx, .xlsm, .csv, .tsv, .txt.
+Set CALX_THREADS to the number of threads recalculation may use.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

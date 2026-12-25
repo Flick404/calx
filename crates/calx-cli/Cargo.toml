@@ -15,5 +15,5 @@ name = "calx-cli"
 path = "src/main.rs"
 
 [dependencies]
-calx-core = { path = "../calx-core", version = "0.2.0" }
-calx-io = { path = "../calx-io", version = "0.2.0" }
+calx-core = { path = "../calx-core", version = "0.3.0" }
+calx-io = { path = "../calx-io", version = "0.3.0" }

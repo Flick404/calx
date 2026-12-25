@@ -84,26 +84,40 @@ assert_eq!(wb.value(0, 2, 0), &Value::Number(1620.6));
 
 ## How fast
 
-Calx and Excel were timed on the same three generated workbooks, on one laptop (24 cores; Excel 16.0, build 20625, calculating on all 32 threads). Both programs gave the same results in every case.
+Calx and Excel were timed on the same three generated workbooks, on one laptop (24 cores; Excel 16.0, build 20625, calculating on all 32 threads), one program straight after the other. Both gave the same results in every case.
+
+Recalculating over and over, each run straight after the last:
 
 | What is recalculated | Calx | Excel | |
 | --- | --- | --- | --- |
-| 40,002 exact-match lookups into a 20,000-row table | 1.5 ms | 55 ms | 37 times quicker |
-| The same, after one value in the table changed | 2.4 ms | 57 ms | 24 times quicker |
-| 601 `SUMIFS`, `COUNTIFS` and `AVERAGEIFS` over 100,000 rows | 2.7 ms | 107 ms | 39 times quicker |
-| The same, after one amount changed | 2.7 ms | 96 ms | 35 times quicker |
-| 400,003 formulas: arithmetic, `IF`, text and a running total | 3.5 ms | 13 ms | 3.7 times quicker |
-| The same, after a cell 100,000 formulas depend on changed | 1.2 ms | 11 ms | 9 times quicker |
-| The same, after a cell 11 formulas depend on changed | 0.6 ms | 5.4 ms | 9 times quicker |
+| 400,003 formulas: arithmetic, `IF`, text and a running total | 0.62 ms | 14 ms | 22 times quicker |
+| The same, after a cell 100,000 formulas depend on changed | 0.59 ms | 9.0 ms | 15 times quicker |
+| The same, after a cell 11 formulas depend on changed | 0.14 ms | 5.4 ms | 40 times quicker |
+| 40,002 exact-match lookups into a 20,000-row table | 1.2 ms | 55 ms | 47 times quicker |
+| The same, after one value in the table changed | 1.3 ms | 57 ms | 44 times quicker |
+| 601 `SUMIFS`, `COUNTIFS` and `AVERAGEIFS` over 100,000 rows | 3.5 ms | 116 ms | 33 times quicker |
+| The same, after one amount changed | 3.3 ms | 104 ms | 32 times quicker |
 
-Files are another matter: Calx opens the 400,003-formula workbook (7 MB) in about 0.9 s where Excel takes 0.7 s, and saves it in 0.9 s where Excel takes 0.5 s.
+One recalculation after both programs have sat idle for a tenth of a second, which is how an edit made by a person finds them:
+
+| What is recalculated | Calx | Excel | |
+| --- | --- | --- | --- |
+| 400,003 formulas: arithmetic, `IF`, text and a running total | 1.7 ms | 21 ms | 12 times quicker |
+| The same, after a cell 100,000 formulas depend on changed | 1.1 ms | 15 ms | 14 times quicker |
+| The same, after a cell 11 formulas depend on changed | 0.81 ms | 8.2 ms | 10 times quicker |
+| 40,002 exact-match lookups into a 20,000-row table | 2.8 ms | 41 ms | 15 times quicker |
+| The same, after one value in the table changed | 2.8 ms | 43 ms | 15 times quicker |
+| 601 `SUMIFS`, `COUNTIFS` and `AVERAGEIFS` over 100,000 rows | 6.1 ms | 89 ms | 15 times quicker |
+| The same, after one amount changed | 5.4 ms | 80 ms | 15 times quicker |
 
 How these were measured, and what to make of them:
 
-- Excel's figures were taken with the machine otherwise idle. Calx's were taken later the same day while another program was using about half the cores, so they are, if anything, on the slow side. Each is the median of nine runs.
+- Each figure is the median of 15 runs, from one pass of `python tools/bench/against_excel.py` for the first table and one with `--pause 100` for the second. The script runs on any Windows machine with Excel; `calx-cli bench` times Calx alone. The numbers will differ on your machine.
+- The second table is the one that matches a person typing. A processor that has been idle takes a fraction of a millisecond to get going and has to fetch the sheet from memory again. That is most of the time Calx needs on these sheets and a small part of Excel's, so the less there is to recalculate, the more it counts.
+- Times this short move from one pass of the script to the next. While this was being tuned, the second row of the first table came out anywhere between 0.3 and 0.8 ms (12 to 28 times quicker), and once, with other programs busy, the first row took 1.3 ms instead of 0.6.
 - The sheets are the kind bulk recalculation is made for: long columns of filled-down formulas. Formulas that are not part of such a column are evaluated one at a time, at about two million a second.
-- The mixed sheet gains least because two of its four columns resist being split up: a running total has to be added from the top down, and 100,000 pieces of text have to be built on every pass.
-- `python tools/bench/against_excel.py` repeats the whole comparison on any Windows machine with Excel; `calx-cli bench` times Calx alone. The numbers will differ on your machine.
+- Files are another matter. Calx opens the 400,003-formula workbook (7 MB) as Excel saved it in 0.59 s where Excel takes 0.68 s, and saves it in 0.83 s where Excel takes 0.46 s.
+- Calx uses three quarters of the logical processors on x86 machines (all of them elsewhere); set `CALX_THREADS` to choose the number.
 
 ## How recalculation works
 

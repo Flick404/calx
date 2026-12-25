@@ -30,7 +30,24 @@ pub(crate) fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync) {
         }
         return;
     }
-    imp::for_each(items, f);
+    imp::for_each(items, f, || {});
+}
+
+/// Like [`for_each`], but the calling thread first does `meanwhile` while
+/// the other threads work through the items, and joins them afterwards.
+pub(crate) fn for_each_with<T: Send>(
+    items: Vec<T>,
+    f: impl Fn(T) + Sync,
+    meanwhile: impl FnOnce(),
+) {
+    if items.is_empty() || imp::width() <= 1 {
+        meanwhile();
+        for item in items {
+            f(item);
+        }
+        return;
+    }
+    imp::for_each(items, f, meanwhile);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -39,7 +56,8 @@ mod imp {
         1
     }
 
-    pub fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync) {
+    pub fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync, meanwhile: impl FnOnce()) {
+        meanwhile();
         for item in items {
             f(item);
         }
@@ -199,7 +217,7 @@ mod imp {
         }
     }
 
-    pub fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync) {
+    pub fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync, meanwhile: impl FnOnce()) {
         let pool = pool();
         // One job at a time: a second caller, or a call made from inside a
         // job, does its own work.
@@ -208,6 +226,7 @@ mod imp {
             // An earlier job panicked on its way out; the lock itself is fine.
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
+                meanwhile();
                 for item in items {
                     f(item);
                 }
@@ -242,6 +261,7 @@ mod imp {
             shared.wake.notify_all();
         }
         let finish = Finish(shared);
+        meanwhile();
         job.work(0, pool.workers + 1);
         drop(finish);
         if shared.panicked.load(Ordering::SeqCst) {
@@ -288,6 +308,21 @@ mod tests {
             });
         });
         assert_eq!(total.load(Ordering::Relaxed), 64);
+    }
+
+    #[test]
+    fn the_caller_can_do_something_else_meanwhile() {
+        let count = AtomicUsize::new(0);
+        let mut done_meanwhile = false;
+        for_each_with(
+            (0..300).collect(),
+            |_: usize| {
+                count.fetch_add(1, Ordering::Relaxed);
+            },
+            || done_meanwhile = true,
+        );
+        assert!(done_meanwhile);
+        assert_eq!(count.load(Ordering::Relaxed), 300);
     }
 
     #[test]

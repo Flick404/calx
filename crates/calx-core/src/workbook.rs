@@ -21,6 +21,7 @@ use std::sync::Arc;
 use crate::addr::{Area, SheetId, MAX_COLS, MAX_ROWS};
 use crate::ast::{Expr, Printer, SheetRef, StructuralEdit};
 use crate::bulk;
+use crate::column::Column;
 use crate::deps::{CellKey, Deps};
 use crate::eval::EvalCtx;
 use crate::input::parse_literal;
@@ -135,6 +136,127 @@ struct Reader {
     sheet: SheetId,
     group: usize,
     drow: i32,
+}
+
+/// A group that is ready to run.
+struct Ready {
+    col: u32,
+    prog: Arc<bulk::Program>,
+    lo: u32,
+    hi: u32,
+    /// The value of each row-independent part of the formula.
+    fixed: Vec<Value>,
+}
+
+enum Prepared {
+    Ready(Ready),
+    /// What has to be recalculated first.
+    Waits(Vec<CellKey>),
+    /// The formula needs something a program cannot do.
+    Unfit,
+    /// The group has nothing waiting.
+    Idle,
+}
+
+/// A group's column, out of its sheet for the length of a run.
+struct Lifted {
+    g: usize,
+    ready: Ready,
+    values: Vec<Value>,
+    mirror: Option<Column>,
+    /// The mirrors behind the columns the program reads.
+    cols: Vec<Arc<Column>>,
+}
+
+/// Works out a lifted group's rows from the top down, on this thread.
+fn fill_chain(wb: &Workbook, sid: SheetId, lifted: &mut Lifted) -> Result<bool, bulk::Bail> {
+    let Lifted {
+        ready,
+        values,
+        mirror,
+        cols,
+        ..
+    } = lifted;
+    let run = bulk::Run {
+        wb,
+        prog: &ready.prog,
+        sheet: sid,
+        col: ready.col,
+        cols: std::mem::take(cols),
+        fixed: std::mem::take(&mut ready.fixed),
+    };
+    let own = mirror.as_mut().ok_or(bulk::Bail)?;
+    bulk::compute_chain(&run, ready.lo as usize, ready.hi as usize, own, values)?;
+    Ok(true)
+}
+
+/// Works out a lifted group's rows a block at a time on all cores, each
+/// core writing its own stretch of the column and of its mirror. The
+/// calling thread does `meanwhile` first and then joins in. Returns
+/// whether every result was a number.
+fn fill_blocks(
+    wb: &Workbook,
+    sid: SheetId,
+    lifted: &mut Lifted,
+    meanwhile: impl FnOnce(),
+) -> Result<bool, bulk::Bail> {
+    let Lifted {
+        ready,
+        values,
+        mirror,
+        cols,
+        ..
+    } = lifted;
+    let (lo, hi) = (ready.lo as usize, ready.hi as usize);
+    let run = bulk::Run {
+        wb,
+        prog: &ready.prog,
+        sheet: sid,
+        col: ready.col,
+        cols: std::mem::take(cols),
+        fixed: std::mem::take(&mut ready.fixed),
+    };
+    let spans = bulk::blocks(lo, hi);
+    let mut slots: Vec<Option<Result<bool, bulk::Bail>>> = (0..spans.len()).map(|_| None).collect();
+    let mut cells = &mut values[lo..=hi];
+    let mut parts = mirror
+        .as_mut()
+        .map(|m| (&mut m.nums[lo..=hi], &mut m.kinds[lo..=hi]));
+    type Piece<'p> = (
+        &'p mut Option<Result<bool, bulk::Bail>>,
+        usize,
+        &'p mut [Value],
+        Option<(&'p mut [f64], &'p mut [u8])>,
+    );
+    let mut items: Vec<Piece<'_>> = Vec::with_capacity(spans.len());
+    for (slot, &(first, n)) in slots.iter_mut().zip(&spans) {
+        let (c, c_rest) = cells.split_at_mut(n);
+        cells = c_rest;
+        let mine = parts.take().map(|(x, k)| {
+            let (x, x_rest) = x.split_at_mut(n);
+            let (k, k_rest) = k.split_at_mut(n);
+            parts = Some((x_rest, k_rest));
+            (x, k)
+        });
+        items.push((slot, first, c, mine));
+    }
+    let work = |(slot, first, cells, mirror): Piece<'_>| {
+        *slot = Some(
+            bulk::compute_block(&run, first, cells.len())
+                .map(|block| bulk::write_block(block, cells, mirror)),
+        );
+    };
+    if hi - lo + 1 >= PARALLEL_ROWS {
+        crate::pool::for_each_with(items, work, meanwhile);
+    } else {
+        meanwhile();
+        items.into_iter().for_each(work);
+    }
+    let mut all_numbers = true;
+    for slot in slots {
+        all_numbers &= slot.unwrap_or(Err(bulk::Bail))?;
+    }
+    Ok(all_numbers)
 }
 
 /// A spreadsheet document.
@@ -1672,23 +1794,17 @@ impl Workbook {
         }
     }
 
-    /// Recalculates the waiting rows of a group in bulk. `Err` lists what
-    /// has to be recalculated first. A group whose formula turns out to
-    /// need something a program cannot do is dissolved into single
-    /// formulas, which the caller then finds waiting.
-    fn run_group(
-        &mut self,
-        si: usize,
-        g: usize,
-        order: &mut Vec<CellKey>,
-    ) -> Result<usize, Vec<CellKey>> {
+    /// Checks that a group can run: nothing it reads is still waiting, and
+    /// the parts of its formula that are the same for every row work out
+    /// to plain values.
+    fn prepare_group(&mut self, si: usize, g: usize) -> Prepared {
         let sid = self.sheets[si].id;
         let Some((col, r0, prog, (lo, hi))) = self.sheets[si].groups.get(g).and_then(|group| {
             group
                 .dirty
                 .map(|d| (group.col, group.r0, group.prog.clone(), d))
         }) else {
-            return Ok(0);
+            return Prepared::Idle;
         };
         // Whatever the rows read has to be up to date first.
         let mut blocked = Vec::new();
@@ -1716,7 +1832,7 @@ impl Workbook {
             self.waiting_cells(a.sheet, a.r1, a.c1, a.r2, a.c2, (si, g), &mut blocked);
         }
         if !blocked.is_empty() {
-            return Err(blocked);
+            return Prepared::Waits(blocked);
         }
         // Anything that reads cells rather than mirrors needs the results of
         // the groups before this one to be in their cells.
@@ -1745,132 +1861,263 @@ impl Workbook {
         }
         blocked.retain(|b| self.is_dirty(*b));
         if !blocked.is_empty() {
-            return Err(blocked);
+            return Prepared::Waits(blocked);
         }
         if !plain {
-            self.dissolve_group(si, g, order);
-            return Ok(0);
+            return Prepared::Unfit;
         }
-        let rows = (hi - lo) as usize + 1;
+        Prepared::Ready(Ready {
+            col,
+            prog,
+            lo,
+            hi,
+            fixed,
+        })
+    }
+
+    /// The mirrors behind the columns a group's program reads.
+    fn source_mirrors(&self, sid: SheetId, ready: &Ready) -> Vec<Arc<Column>> {
+        ready
+            .prog
+            .sources
+            .iter()
+            .map(|s| match self.sheet_by_id(s.sheet) {
+                // A group's own column is read from the mirror it is writing.
+                Some(sheet) if !(s.sheet == sid && s.col == ready.col) => sheet.column(s.col),
+                _ => Arc::new(Column::default()),
+            })
+            .collect()
+    }
+
+    /// Takes a ready group's column of values, and the mirror of it, out
+    /// of the sheet for the length of a run: the rest of the workbook is
+    /// then only read, and each core can fill its own stretch of both.
+    fn lift(&mut self, si: usize, g: usize, ready: Ready) -> Lifted {
+        let sid = self.sheets[si].id;
+        let cols = self.source_mirrors(sid, &ready);
+        let values = std::mem::take(&mut self.sheets[si].cols[ready.col as usize].values);
+        let mut mirror = self.sheets[si].take_column(ready.col);
+        if ready.prog.chain && mirror.is_none() {
+            // A chain reads its earlier rows from the mirror it writes.
+            mirror = Some(Column::of(&values));
+        }
+        if let Some(m) = mirror.as_mut() {
+            m.reserve_rows(ready.hi as usize + 1);
+        }
+        Lifted {
+            g,
+            ready,
+            values,
+            mirror,
+            cols,
+        }
+    }
+
+    /// Puts a lifted column back. A run that went through settles its
+    /// group; one that gave up turns the group back into single formulas.
+    /// Returns the rows recalculated.
+    fn land(
+        &mut self,
+        si: usize,
+        lifted: Lifted,
+        outcome: Result<bool, bulk::Bail>,
+        order: &mut Vec<CellKey>,
+    ) -> usize {
+        let Lifted {
+            g,
+            ready,
+            values,
+            mirror,
+            ..
+        } = lifted;
+        self.sheets[si].cols[ready.col as usize].values = values;
+        match outcome {
+            Ok(numbers) => {
+                // A chain keeps its mirror up row by row; otherwise only a
+                // column of numbers has been mirrored.
+                if let Some(mut m) = mirror {
+                    if ready.prog.chain || numbers {
+                        m.recount(ready.lo as usize, ready.hi as usize);
+                        self.sheets[si].set_column(ready.col, m);
+                    }
+                }
+                self.sheets[si].groups.settle(g);
+                (ready.hi - ready.lo) as usize + 1
+            }
+            Err(bulk::Bail) => {
+                self.dissolve_group(si, g, order);
+                0
+            }
+        }
+    }
+
+    /// A column worked out from the top down that is ready to run and has
+    /// nothing to do with the group `ready`: it can run on this thread
+    /// while the other cores work on that group.
+    fn partner(
+        &mut self,
+        si: usize,
+        g: usize,
+        ready: &Ready,
+        order: &mut Vec<CellKey>,
+    ) -> Option<(usize, Ready)> {
+        let sid = self.sheets[si].id;
+        let reads = |prog: &bulk::Program, col: u32| {
+            prog.reads.iter().any(|s| s.sheet == sid && s.col == col)
+                || prog
+                    .fixed_areas
+                    .iter()
+                    .any(|a| a.sheet == sid && a.c1 <= col && col <= a.c2)
+        };
+        for other in self.sheets[si].groups.waiting.clone() {
+            if other == g {
+                continue;
+            }
+            let Some((col, prog)) = self.sheets[si]
+                .groups
+                .get(other)
+                .filter(|group| group.prog.chain)
+                .map(|group| (group.col, group.prog.clone()))
+            else {
+                continue;
+            };
+            // Both columns are out of the sheet while they run, so neither
+            // may read the other.
+            if reads(&prog, ready.col) || reads(&ready.prog, col) {
+                continue;
+            }
+            let mut prepared = self.prepare_group(si, other);
+            if let Prepared::Waits(blockers) = &prepared {
+                // A few single formulas stand in its way (the first cell
+                // of a running total, typically): they are worked out now
+                // if they are ready themselves.
+                let single =
+                    blockers.len() <= 8 && blockers.iter().all(|b| self.group_of(*b).is_none());
+                if single
+                    && blockers
+                        .clone()
+                        .into_iter()
+                        .all(|b| self.eval_now(b, order))
+                {
+                    prepared = self.prepare_group(si, other);
+                }
+            }
+            if let Prepared::Ready(theirs) = prepared {
+                return Some((other, theirs));
+            }
+        }
+        None
+    }
+
+    /// Evaluates a single formula on the spot if everything it reads is up
+    /// to date, and stores the result. False if it has to wait.
+    fn eval_now(&mut self, key: CellKey, order: &mut Vec<CellKey>) -> bool {
+        if !self.is_dirty(key) {
+            return true;
+        }
+        self.flush();
+        let (value, blocked, array) = self.eval_cell(key);
+        if !blocked.is_empty() {
+            return false;
+        }
+        if let Some(f) = self.formula_at_mut(key) {
+            f.array = array;
+        }
+        self.store(key, value, order);
+        true
+    }
+
+    /// Recalculates the waiting rows of a group in bulk. `Err` lists what
+    /// has to be recalculated first. A group whose formula turns out to
+    /// need something a program cannot do is dissolved into single
+    /// formulas, which the caller then finds waiting.
+    fn run_group(
+        &mut self,
+        si: usize,
+        g: usize,
+        order: &mut Vec<CellKey>,
+    ) -> Result<usize, Vec<CellKey>> {
+        let ready = match self.prepare_group(si, g) {
+            Prepared::Ready(ready) => ready,
+            Prepared::Waits(blocked) => return Err(blocked),
+            Prepared::Unfit => {
+                self.dissolve_group(si, g, order);
+                return Ok(0);
+            }
+            Prepared::Idle => return Ok(0),
+        };
+        let sid = self.sheets[si].id;
+        let rows = (ready.hi - ready.lo) as usize + 1;
         let _t = crate::trace::span(|| {
             format!(
                 "column {}{}: {rows} rows",
-                crate::addr::col_name(col),
-                if prog.chain { " (top-down)" } else { "" }
+                crate::addr::col_name(ready.col),
+                if ready.prog.chain { " (top-down)" } else { "" }
             )
         });
-        let mirrors = |wb: &Workbook| -> Vec<Arc<crate::column::Column>> {
-            prog.sources
-                .iter()
-                .map(|s| match wb.sheet_by_id(s.sheet) {
-                    // A group's own column is read from the mirror it is writing.
-                    Some(sheet) if !(s.sheet == sid && s.col == col) => sheet.column(s.col),
-                    _ => Arc::new(crate::column::Column::default()),
-                })
-                .collect()
-        };
-        let (lo_u, hi_u) = (lo as usize, hi as usize);
-
-        if prog.chain || !prog.reads_cells {
-            // The column's values and its mirror are taken out of the sheet
-            // for the run: the rest of the workbook is then only read, and
-            // each core fills its own stretch of both.
-            let mut values = std::mem::take(&mut self.sheets[si].cols[col as usize].values);
-            let mut mirror = self.sheets[si].take_column(col);
-            if prog.chain && mirror.is_none() {
-                // A chain reads its earlier rows from the mirror it writes.
-                mirror = Some(crate::column::Column::of(&values));
-            }
-            if let Some(m) = mirror.as_mut() {
-                m.reserve_rows(hi_u + 1);
-            }
-            let cols = mirrors(self);
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || -> Result<bool, bulk::Bail> {
-                    let run = bulk::Run {
-                        wb: self,
-                        prog: &prog,
-                        sheet: sid,
-                        col,
-                        cols,
-                        fixed,
-                    };
-                    if prog.chain {
-                        let own = mirror.as_mut().ok_or(bulk::Bail)?;
-                        bulk::compute_chain(&run, lo_u, hi_u, own, &mut values)?;
-                        return Ok(true);
-                    }
-                    let spans = bulk::blocks(lo_u, hi_u);
-                    let mut slots: Vec<Option<Result<bool, bulk::Bail>>> =
-                        (0..spans.len()).map(|_| None).collect();
-                    let mut cells = &mut values[lo_u..=hi_u];
-                    let mut parts = mirror
-                        .as_mut()
-                        .map(|m| (&mut m.nums[lo_u..=hi_u], &mut m.kinds[lo_u..=hi_u]));
-                    type Piece<'p> = (
-                        &'p mut Option<Result<bool, bulk::Bail>>,
-                        usize,
-                        &'p mut [Value],
-                        Option<(&'p mut [f64], &'p mut [u8])>,
-                    );
-                    let mut items: Vec<Piece<'_>> = Vec::with_capacity(spans.len());
-                    for (slot, &(first, n)) in slots.iter_mut().zip(&spans) {
-                        let (c, c_rest) = cells.split_at_mut(n);
-                        cells = c_rest;
-                        let mine = parts.take().map(|(x, k)| {
-                            let (x, x_rest) = x.split_at_mut(n);
-                            let (k, k_rest) = k.split_at_mut(n);
-                            parts = Some((x_rest, k_rest));
-                            (x, k)
-                        });
-                        items.push((slot, first, c, mine));
-                    }
-                    let work = |(slot, first, cells, mirror): Piece<'_>| {
-                        *slot = Some(
-                            bulk::compute_block(&run, first, cells.len())
-                                .map(|block| bulk::write_block(block, cells, mirror)),
-                        );
-                    };
-                    if rows >= PARALLEL_ROWS {
-                        crate::pool::for_each(items, work);
-                    } else {
-                        items.into_iter().for_each(work);
-                    }
-                    let mut all_numbers = true;
-                    for slot in slots {
-                        all_numbers &= slot.unwrap_or(Err(bulk::Bail))?;
-                    }
-                    Ok(all_numbers)
-                },
-            ));
-            self.sheets[si].cols[col as usize].values = values;
-            let outcome = match outcome {
-                Ok(outcome) => outcome,
-                Err(panic) => std::panic::resume_unwind(panic),
-            };
-            return match outcome {
-                Ok(numbers) => {
-                    // A chain keeps its mirror up row by row; otherwise only
-                    // a column of numbers has been mirrored.
-                    if let Some(mut m) = mirror {
-                        if prog.chain || numbers {
-                            m.recount(lo_u, hi_u);
-                            self.sheets[si].set_column(col, m);
-                        }
-                    }
-                    self.sheets[si].groups.settle(g);
-                    Ok(rows)
-                }
-                Err(bulk::Bail) => {
-                    self.dissolve_group(si, g, order);
-                    Ok(0)
-                }
-            };
+        if ready.prog.reads_cells && !ready.prog.chain {
+            return Ok(self.run_buffered(si, g, ready, order));
         }
+        let partner = if !ready.prog.chain && rows >= PARALLEL_ROWS {
+            self.partner(si, g, &ready, order)
+        } else {
+            None
+        };
+        let mut first = self.lift(si, g, ready);
+        let mut second = partner.map(|(other, theirs)| self.lift(si, other, theirs));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let wb: &Workbook = self;
+            if first.ready.prog.chain {
+                return (fill_chain(wb, sid, &mut first), None);
+            }
+            let mut alongside = None;
+            let mine = fill_blocks(wb, sid, &mut first, || {
+                if let Some(lifted) = second.as_mut() {
+                    let _t = crate::trace::span(|| {
+                        format!(
+                            "column {} (top-down, alongside)",
+                            crate::addr::col_name(lifted.ready.col)
+                        )
+                    });
+                    alongside = Some(fill_chain(wb, sid, lifted));
+                }
+            });
+            (mine, alongside)
+        }));
+        match outcome {
+            Ok((mine, alongside)) => {
+                let mut done = self.land(si, first, mine, order);
+                if let Some(lifted) = second {
+                    done += self.land(si, lifted, alongside.unwrap_or(Err(bulk::Bail)), order);
+                }
+                Ok(done)
+            }
+            Err(panic) => {
+                // The columns go back where they belong before the panic goes on.
+                self.sheets[si].cols[first.ready.col as usize].values = first.values;
+                if let Some(lifted) = second {
+                    self.sheets[si].cols[lifted.ready.col as usize].values = lifted.values;
+                }
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
 
-        // The program hands references to functions, which follow them to
-        // the cells: the column stays where it is and the results are
-        // written once the run is over.
+    /// Runs a group whose program hands references to functions, which
+    /// follow them to the cells: the column stays where it is and the
+    /// results are written once the run is over. Returns the rows done.
+    fn run_buffered(
+        &mut self,
+        si: usize,
+        g: usize,
+        ready: Ready,
+        order: &mut Vec<CellKey>,
+    ) -> usize {
+        let sid = self.sheets[si].id;
+        let (lo_u, hi_u) = (ready.lo as usize, ready.hi as usize);
+        let rows = hi_u - lo_u + 1;
+        let col = ready.col;
+        let prog = ready.prog.clone();
         let share = rows
             .div_ceil(4 * crate::pool::width())
             .next_power_of_two()
@@ -1886,8 +2133,8 @@ impl Workbook {
                 prog: &prog,
                 sheet: sid,
                 col,
-                cols: mirrors(self),
-                fixed,
+                cols: self.source_mirrors(sid, &ready),
+                fixed: ready.fixed,
             };
             let mut slots: Vec<Option<Result<bulk::Block, bulk::Bail>>> =
                 (0..spans.len()).map(|_| None).collect();
@@ -1910,7 +2157,7 @@ impl Workbook {
         };
         let Ok(blocks) = results else {
             self.dissolve_group(si, g, order);
-            return Ok(0);
+            return 0;
         };
         // The mirror now, for the groups that read this one; the cells later.
         let sheet = &mut self.sheets[si];
@@ -1933,7 +2180,25 @@ impl Workbook {
             spans,
             blocks,
         });
-        Ok(rows)
+        rows
+    }
+
+    /// True for a single formula that reads a great many cells (a total
+    /// over a whole column, say) and waits to be recalculated: one worth
+    /// evaluating on a core of its own.
+    fn is_weighty(&self, key: CellKey) -> bool {
+        let Some(c) = self.cell_at(key) else {
+            return false;
+        };
+        if c.flags & (DIRTY | REG) != (DIRTY | REG) {
+            return false;
+        }
+        c.formula.is_some_and(|f| {
+            !f.volatile
+                && f.spill.is_none()
+                && f.watch.is_none()
+                && f.precedents.iter().map(|a| a.cell_count()).sum::<u64>() >= 20_000
+        })
     }
 
     /// Puts the results of the groups recalculated so far into their cells:
@@ -2034,6 +2299,56 @@ impl Workbook {
                 } else {
                     // A single formula reads cells: put the groups' results there first.
                     self.flush();
+                    // Formulas that each read a great many cells and wait one
+                    // after another are evaluated side by side. A result is
+                    // only kept if the formula read nothing that was still
+                    // waiting; the rest are evaluated the ordinary way.
+                    if stack.len() == 1 && self.is_weighty(key) {
+                        let mut batch = vec![key];
+                        for k in order[i..].iter().take(64) {
+                            if !batch.contains(k) && self.is_weighty(*k) {
+                                batch.push(*k);
+                            }
+                        }
+                        if batch.len() > 1 {
+                            let _t =
+                                crate::trace::span(|| "single formulas, side by side".to_string());
+                            type Evaluated = (Value, Vec<CellKey>, bool);
+                            let mut slots: Vec<Option<Evaluated>> =
+                                (0..batch.len()).map(|_| None).collect();
+                            {
+                                let wb: &Workbook = self;
+                                let items: Vec<_> =
+                                    slots.iter_mut().zip(batch.iter().copied()).collect();
+                                crate::pool::for_each(
+                                    items,
+                                    |(slot, k): (&mut Option<Evaluated>, CellKey)| {
+                                        *slot = Some(wb.eval_cell(k));
+                                    },
+                                );
+                            }
+                            for (k, slot) in batch.iter().zip(slots) {
+                                let Some((value, blocked, array)) = slot else {
+                                    break;
+                                };
+                                if matches!(value, Value::Array(_)) {
+                                    // It would spill, which changes cells the others may have read.
+                                    break;
+                                }
+                                if !blocked.is_empty() {
+                                    continue;
+                                }
+                                evaluated += 1;
+                                if let Some(f) = self.formula_at_mut(*k) {
+                                    f.array = array;
+                                }
+                                self.store(*k, value, &mut order);
+                            }
+                            if !self.is_dirty(key) {
+                                continue;
+                            }
+                        }
+                    }
                     evaluated += 1;
                     let _t = crate::trace::span(|| "single formulas".to_string());
                     let (value, mut blocked, array) = self.eval_cell(key);

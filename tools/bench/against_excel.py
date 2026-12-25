@@ -57,6 +57,7 @@ def build_calx():
 
 
 HIGH_PRIORITY = False
+PAUSE = 0
 
 
 def run_calx(exe, args):
@@ -197,8 +198,16 @@ def time_excel(xl, calx_file, excel_file, checks, edits, repeat, workdir):
         if not isinstance(got, (int, float)) or not math.isclose(got, want, rel_tol=1e-9, abs_tol=1e-9):
             result["disagree"].append("%s: Calx %r, Excel %r" % (cell, want, got))
 
+    def rest():
+        if PAUSE:
+            time.sleep(PAUSE / 1e3)
+
     def recalculate():
-        return statistics.median([clock(app.CalculateFull) for _ in range(repeat)])
+        samples = []
+        for _ in range(repeat):
+            rest()
+            samples.append(clock(app.CalculateFull))
+        return statistics.median(samples)
 
     def change(offset):
         """Changes each input `repeat` times; returns [(median, did the sheet follow?)]."""
@@ -208,6 +217,7 @@ def time_excel(xl, calx_file, excel_file, checks, edits, repeat, workdir):
             cell = sheet.Range(edit["cell"])
             samples, followed, last = [], True, watch.Value2
             for i in range(repeat):
+                rest()
                 started = time.perf_counter()
                 cell.Value2 = edit["value"] + offset + i
                 app.Calculate()
@@ -266,9 +276,12 @@ def main():
     parser.add_argument("--keep", action="store_true", help="keep the workbooks")
     parser.add_argument("--high-priority", action="store_true",
                         help="run both programs at high priority (for a machine that is busy)")
+    parser.add_argument("--pause", type=int, default=0, metavar="MS",
+                        help="let both programs sit idle this long before each timed recalculation")
     args = parser.parse_args()
-    global HIGH_PRIORITY
+    global HIGH_PRIORITY, PAUSE
     HIGH_PRIORITY = args.high_priority
+    PAUSE = args.pause
 
     exe = build_calx()
     workdir = os.path.abspath(args.dir) if args.dir else tempfile.mkdtemp(prefix="calx_bench_")
@@ -276,12 +289,15 @@ def main():
 
     with Excel() as xl:
         print(xl.describe())
-        print("%d logical processors; one call into Excel costs about %.2f ms; medians of %d runs"
-              % (os.cpu_count(), xl.call_cost(), args.repeat))
+        print("%d logical processors; one call into Excel costs about %.2f ms; medians of %d runs%s"
+              % (os.cpu_count(), xl.call_cost(), args.repeat,
+                 ", each after %d ms of rest" % args.pause if args.pause else ""))
         for kind in args.sheets.split(","):
             calx_file = os.path.join(workdir, "%s_calx.xlsx" % kind)
             excel_file = os.path.join(workdir, "%s_excel.xlsx" % kind)
             options = ["--sheet", kind, "--repeat", str(args.repeat), "--save", calx_file]
+            if args.pause:
+                options += ["--pause", str(args.pause)]
             if args.rows:
                 options.insert(0, str(args.rows))
             calx, checks, edits = run_calx(exe, options)

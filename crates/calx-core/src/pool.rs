@@ -80,12 +80,14 @@ mod imp {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    /// The work on offer: call `run(i)` for every `i` below `total`. A call
-    /// for an item somebody else has taken does nothing and returns false.
-    /// The first `urgent` items are not to wait behind the others. It
-    /// lives on the stack of the thread that offers it.
+    /// The work on offer: items `0..total`. `claim(i)` says whether the
+    /// calling thread is the one to do item `i` (somebody else may have
+    /// taken it), `exec(i)` does it. The first `urgent` items are not to
+    /// wait behind the others. It lives on the stack of the thread that
+    /// offers it.
     struct Job<'a> {
-        run: &'a (dyn Fn(usize) -> bool + Sync),
+        claim: &'a (dyn Fn(usize) -> bool + Sync),
+        exec: &'a (dyn Fn(usize) + Sync),
         total: usize,
         urgent: usize,
     }
@@ -97,9 +99,25 @@ mod imp {
         /// so that the threads do not all go for the same items. Nothing
         /// here is written by every thread for every item: a count of
         /// what is left, kept that way, cost more than the items did.
-        fn work(&self, who: usize, threads: usize) {
+        ///
+        /// `found_work` is called once, when the thread gets its first
+        /// item: that is when it is worth waking more sleepers. A small
+        /// job is over before the first of them is up, and the rest are
+        /// then left asleep.
+        fn work(&self, who: usize, threads: usize, found_work: &dyn Fn()) {
+            let mut first = true;
+            let mut take = |i: usize| {
+                if !(self.claim)(i) {
+                    return false;
+                }
+                if std::mem::take(&mut first) {
+                    found_work();
+                }
+                (self.exec)(i);
+                true
+            };
             for i in 0..self.urgent {
-                if (self.run)(i) {
+                if take(i) {
                     break;
                 }
             }
@@ -107,10 +125,10 @@ mod imp {
             let from = self.urgent + who * rest / threads;
             let to = self.urgent + (who + 1) * rest / threads;
             for i in from..to {
-                (self.run)(i);
+                take(i);
             }
             for step in 0..self.total {
-                (self.run)((to + step) % self.total);
+                take((to + step) % self.total);
             }
         }
     }
@@ -244,7 +262,6 @@ mod imp {
                 }
             }
             seen = shared.epoch.load(Ordering::SeqCst);
-            shared.pass_on(who);
             // Say "I may be looking at the job" before looking: the thread
             // that offers a job takes it back first and then waits for
             // `active` to fall to zero, so either it sees this worker and
@@ -254,7 +271,10 @@ mod imp {
             if !job.is_null() {
                 // SAFETY: see above; the job outlives every worker counted in `active`.
                 let job = unsafe { &*job };
-                if catch_unwind(AssertUnwindSafe(|| job.work(who, threads))).is_err() {
+                let call_for_help = || shared.pass_on(who);
+                if catch_unwind(AssertUnwindSafe(|| job.work(who, threads, &call_for_help)))
+                    .is_err()
+                {
                     shared.panicked.store(true, Ordering::SeqCst);
                 }
             }
@@ -308,18 +328,17 @@ mod imp {
         // set costs next to nothing, which matters when every thread looks
         // for leftovers at the end.
         let taken: Vec<AtomicBool> = (0..total).map(|_| AtomicBool::new(false)).collect();
-        let run = |i: usize| {
-            if taken[i].load(Ordering::Relaxed) || taken[i].swap(true, Ordering::AcqRel) {
-                return false;
-            }
+        let claim =
+            |i: usize| !(taken[i].load(Ordering::Relaxed) || taken[i].swap(true, Ordering::AcqRel));
+        let exec = |i: usize| {
             let item = slots[i].lock().unwrap_or_else(|p| p.into_inner()).take();
             if let Some(item) = item {
                 f(item);
             }
-            true
         };
         let job = Job {
-            run: &run,
+            claim: &claim,
+            exec: &exec,
             total,
             urgent,
         };
@@ -333,7 +352,7 @@ mod imp {
         shared.pass_on(0);
         let finish = Finish(shared);
         meanwhile();
-        job.work(0, pool.workers + 1);
+        job.work(0, pool.workers + 1, &|| {});
         drop(finish);
         if shared.panicked.load(Ordering::SeqCst) {
             panic!("a calculation thread panicked");

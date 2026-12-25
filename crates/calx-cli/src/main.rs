@@ -32,6 +32,7 @@ USAGE
         --save <file.xlsx>               Also save the sheet, to time another program on it
         --read <file.xlsx>               Instead, time reading a saved workbook
         --trace                          Also show where a full recalculation spends its time
+        --pause <ms>                     Rest this long before each timed recalculation
   calx-cli --version
 
 Files are read by extension: .xlsx, .xlsm, .csv, .tsv, .txt.";

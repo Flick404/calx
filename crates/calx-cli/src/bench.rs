@@ -185,7 +185,10 @@ fn line(label: &str, ms: f64, note: &str) {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let (positional, options) = split_args(args, &["--sheet", "--repeat", "--save", "--read"]);
+    let (positional, options) = split_args(
+        args,
+        &["--sheet", "--repeat", "--save", "--read", "--pause"],
+    );
     let trace = options.contains_key("--trace");
     let repeat: usize = match options.get("--repeat") {
         Some(v) => v
@@ -194,6 +197,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .filter(|n| *n >= 1)
             .ok_or_else(|| format!("`{v}` is not a number of runs"))?,
         None => 5,
+    };
+    // A rest before each timed recalculation, to time the first one after
+    // the program has sat idle rather than one in a row of many.
+    let pause = match options.get("--pause") {
+        Some(v) => {
+            let ms: u64 = v
+                .parse()
+                .map_err(|_| format!("`{v}` is not a number of milliseconds"))?;
+            std::time::Duration::from_millis(ms)
+        }
+        None => std::time::Duration::ZERO,
+    };
+    let rest = || {
+        if !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
     };
     if let Some(path) = options.get("--read") {
         return read(path, repeat);
@@ -229,7 +248,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut samples: Vec<f64> = (0..repeat).map(|_| timed(|| wb.recalc_all()).1).collect();
+    let mut samples: Vec<f64> = (0..repeat)
+        .map(|_| {
+            rest();
+            timed(|| wb.recalc_all()).1
+        })
+        .collect();
     let full_best = best(&samples);
     let full = median(&mut samples);
 
@@ -275,6 +299,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut samples = Vec::new();
         let mut follow = 0;
         for i in 0..repeat {
+            rest();
             let ((), ms) = timed(|| {
                 wb.set_value(0, r, c, Value::Number(value + i as f64));
                 wb.recalc();

@@ -157,10 +157,6 @@ The suite includes the conformance corpus. To re-run the comparison against Exce
 
 Bug reports with a formula or a small file attached are the most useful thing you can send. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## How it was made
-
-Calx was written by an AI coding agent (Claude, through Claude Code) in a single session, at the request of this repository's owner, who did not write the code. Judge it by what was checked rather than by who wrote it: the conformance corpus against Excel, the round trip of its files through Excel, and the test suite. If you find a wrong result, please open an issue.
-
 ## The name
 
 *Calx* is Latin for a small stone, the kind people once counted with; it is the root of "calculate". It is also the old chemists' word for the oxide left when a metal is heated. A calculator made of rust.

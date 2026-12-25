@@ -30,12 +30,16 @@ pub(crate) fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync) {
         }
         return;
     }
-    imp::for_each(items, f, || {});
+    imp::for_each(0, items, f, || {});
 }
 
 /// Like [`for_each`], but the calling thread first does `meanwhile` while
 /// the other threads work through the items, and joins them afterwards.
+/// The first `urgent` items are started before any other, one by each of
+/// the first threads to arrive: for the few large items of a job that
+/// would otherwise wait behind a thread's share of small ones.
 pub(crate) fn for_each_with<T: Send>(
+    urgent: usize,
     items: Vec<T>,
     f: impl Fn(T) + Sync,
     meanwhile: impl FnOnce(),
@@ -47,7 +51,7 @@ pub(crate) fn for_each_with<T: Send>(
         }
         return;
     }
-    imp::for_each(items, f, meanwhile);
+    imp::for_each(urgent.min(items.len()), items, f, meanwhile);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -56,7 +60,12 @@ mod imp {
         1
     }
 
-    pub fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync, meanwhile: impl FnOnce()) {
+    pub fn for_each<T: Send>(
+        _urgent: usize,
+        items: Vec<T>,
+        f: impl Fn(T) + Sync,
+        meanwhile: impl FnOnce(),
+    ) {
         meanwhile();
         for item in items {
             f(item);
@@ -68,31 +77,40 @@ mod imp {
 mod imp {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     /// The work on offer: call `run(i)` for every `i` below `total`. A call
-    /// for an item somebody else has taken does nothing; `left` counts the
-    /// items nobody has taken yet. It lives on the stack of the thread that
-    /// offers it.
+    /// for an item somebody else has taken does nothing and returns false.
+    /// The first `urgent` items are not to wait behind the others. It
+    /// lives on the stack of the thread that offers it.
     struct Job<'a> {
-        run: &'a (dyn Fn(usize) + Sync),
-        left: &'a AtomicUsize,
+        run: &'a (dyn Fn(usize) -> bool + Sync),
         total: usize,
+        urgent: usize,
     }
 
     impl Job<'_> {
-        /// Thread `who` of `threads` works through the job: its own share
-        /// of the items first, then whatever is left.
+        /// Thread `who` of `threads` works through the job: one of the
+        /// urgent items if it gets one, then its own share of the others,
+        /// then whatever nobody has taken, starting behind its own share
+        /// so that the threads do not all go for the same items. Nothing
+        /// here is written by every thread for every item: a count of
+        /// what is left, kept that way, cost more than the items did.
         fn work(&self, who: usize, threads: usize) {
-            let (from, to) = (who * self.total / threads, (who + 1) * self.total / threads);
+            for i in 0..self.urgent {
+                if (self.run)(i) {
+                    break;
+                }
+            }
+            let rest = self.total - self.urgent;
+            let from = self.urgent + who * rest / threads;
+            let to = self.urgent + (who + 1) * rest / threads;
             for i in from..to {
                 (self.run)(i);
             }
-            if self.left.load(Ordering::Relaxed) > 0 {
-                for i in 0..self.total {
-                    (self.run)(i);
-                }
+            for step in 0..self.total {
+                (self.run)((to + step) % self.total);
             }
         }
     }
@@ -104,11 +122,38 @@ mod imp {
         epoch: AtomicU64,
         /// Workers that may be looking at `job`.
         active: AtomicUsize,
-        /// Workers asleep on `wake`.
-        sleepers: AtomicUsize,
         panicked: AtomicBool,
-        lock: Mutex<()>,
-        wake: Condvar,
+        /// For each worker, by its number: whether it has gone to sleep and
+        /// has to be woken for the next job.
+        asleep: Vec<AtomicBool>,
+        /// The workers' threads, by number, to wake them by.
+        threads: OnceLock<Vec<Option<std::thread::Thread>>>,
+    }
+
+    /// Each thread that learns of a job wakes this many sleepers, who wake
+    /// as many each: the caller is back at work after a few wake-ups, and
+    /// no worker is more than two steps from it on any machine this size.
+    const FAN: usize = 4;
+
+    impl Shared {
+        /// Thread `who` (0 is the caller) wakes the sleeping workers that
+        /// are its to wake.
+        fn pass_on(&self, who: usize) {
+            let Some(threads) = self.threads.get() else {
+                return;
+            };
+            for worker in who * FAN + 1..=who * FAN + FAN {
+                let asleep = self
+                    .asleep
+                    .get(worker)
+                    .is_some_and(|a| a.load(Ordering::SeqCst));
+                if asleep {
+                    if let Some(Some(thread)) = threads.get(worker) {
+                        thread.unpark();
+                    }
+                }
+            }
+        }
     }
 
     struct Pool {
@@ -119,35 +164,51 @@ mod imp {
     }
 
     /// How long an idle worker keeps watching for the next job before it
-    /// goes to sleep. Waking a sleeping thread takes longer than most jobs do.
-    const LINGER: Duration = Duration::from_millis(3);
+    /// goes to sleep. Watching keeps a processor busy, which slows down
+    /// whatever the calling thread does on its own in the meantime (the
+    /// two share a core, as often as not); sleeping costs the next job a
+    /// few hundredths of a millisecond until everybody is back. So: long
+    /// enough to bridge the jobs of one recalculation, no longer. (Timed on
+    /// a 24-core laptop at 0.06, 0.15, 0.4, 1 and 3 ms: this was the best
+    /// across full recalculations and single edits.)
+    const LINGER: Duration = Duration::from_micros(400);
 
     fn pool() -> &'static Pool {
         static POOL: OnceLock<Pool> = OnceLock::new();
         POOL.get_or_init(|| {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
+            // CALX_THREADS limits the number of threads used (1 = no extra threads).
+            let asked = std::env::var("CALX_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|n| *n >= 1);
+            let threads = asked
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                })
                 .min(64);
             let shared = Arc::new(Shared {
                 job: AtomicPtr::new(std::ptr::null_mut()),
                 epoch: AtomicU64::new(0),
                 active: AtomicUsize::new(0),
-                sleepers: AtomicUsize::new(0),
                 panicked: AtomicBool::new(false),
-                lock: Mutex::new(()),
-                wake: Condvar::new(),
+                asleep: (0..threads).map(|_| AtomicBool::new(false)).collect(),
+                threads: OnceLock::new(),
             });
             let mut workers = 0;
+            let mut handles: Vec<Option<std::thread::Thread>> = vec![None];
             for i in 1..threads {
                 let shared = shared.clone();
                 let spawned = std::thread::Builder::new()
                     .name(format!("calx-{i}"))
                     .spawn(move || worker(&shared, i, threads));
-                if spawned.is_ok() {
+                handles.push(spawned.ok().map(|handle| {
                     workers += 1;
-                }
+                    handle.thread().clone()
+                }));
             }
+            let _ = shared.threads.set(handles);
             Pool {
                 shared,
                 workers,
@@ -169,17 +230,21 @@ mod imp {
             while shared.epoch.load(Ordering::SeqCst) == seen {
                 std::hint::spin_loop();
                 spins = spins.wrapping_add(1);
-                if spins % 512 == 0 && idle.elapsed() > LINGER {
-                    let mut guard = shared.lock.lock().unwrap_or_else(|p| p.into_inner());
-                    shared.sleepers.fetch_add(1, Ordering::SeqCst);
+                if spins % 64 == 0 && idle.elapsed() > LINGER && shared.threads.get().is_some() {
+                    // Say so first, then look once more: whoever offers a
+                    // job after this look finds the note and wakes this
+                    // thread, and a wake-up that comes before the sleep
+                    // makes the sleep return at once.
+                    shared.asleep[who].store(true, Ordering::SeqCst);
                     while shared.epoch.load(Ordering::SeqCst) == seen {
-                        guard = shared.wake.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        std::thread::park();
                     }
-                    shared.sleepers.fetch_sub(1, Ordering::SeqCst);
+                    shared.asleep[who].store(false, Ordering::SeqCst);
                     break;
                 }
             }
             seen = shared.epoch.load(Ordering::SeqCst);
+            shared.pass_on(who);
             // Say "I may be looking at the job" before looking: the thread
             // that offers a job takes it back first and then waits for
             // `active` to fall to zero, so either it sees this worker and
@@ -189,9 +254,7 @@ mod imp {
             if !job.is_null() {
                 // SAFETY: see above; the job outlives every worker counted in `active`.
                 let job = unsafe { &*job };
-                if job.left.load(Ordering::Relaxed) > 0
-                    && catch_unwind(AssertUnwindSafe(|| job.work(who, threads))).is_err()
-                {
+                if catch_unwind(AssertUnwindSafe(|| job.work(who, threads))).is_err() {
                     shared.panicked.store(true, Ordering::SeqCst);
                 }
             }
@@ -217,7 +280,12 @@ mod imp {
         }
     }
 
-    pub fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync, meanwhile: impl FnOnce()) {
+    pub fn for_each<T: Send>(
+        urgent: usize,
+        items: Vec<T>,
+        f: impl Fn(T) + Sync,
+        meanwhile: impl FnOnce(),
+    ) {
         let pool = pool();
         // One job at a time: a second caller, or a call made from inside a
         // job, does its own work.
@@ -236,18 +304,24 @@ mod imp {
         let shared = &*pool.shared;
         let total = items.len();
         let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|t| Mutex::new(Some(t))).collect();
-        let left = AtomicUsize::new(total);
+        // Whether an item has been taken. Looking at a flag that is already
+        // set costs next to nothing, which matters when every thread looks
+        // for leftovers at the end.
+        let taken: Vec<AtomicBool> = (0..total).map(|_| AtomicBool::new(false)).collect();
         let run = |i: usize| {
+            if taken[i].load(Ordering::Relaxed) || taken[i].swap(true, Ordering::AcqRel) {
+                return false;
+            }
             let item = slots[i].lock().unwrap_or_else(|p| p.into_inner()).take();
             if let Some(item) = item {
-                left.fetch_sub(1, Ordering::Relaxed);
                 f(item);
             }
+            true
         };
         let job = Job {
             run: &run,
-            left: &left,
             total,
+            urgent,
         };
         shared.panicked.store(false, Ordering::SeqCst);
         // SAFETY: only the lifetime is erased. `Finish` takes the pointer
@@ -256,10 +330,7 @@ mod imp {
         let erased = &job as *const Job<'_> as *mut Job<'static>;
         shared.job.store(erased, Ordering::SeqCst);
         shared.epoch.fetch_add(1, Ordering::SeqCst);
-        if shared.sleepers.load(Ordering::SeqCst) > 0 {
-            let _guard = shared.lock.lock().unwrap_or_else(|p| p.into_inner());
-            shared.wake.notify_all();
-        }
+        shared.pass_on(0);
         let finish = Finish(shared);
         meanwhile();
         job.work(0, pool.workers + 1);
@@ -315,6 +386,7 @@ mod tests {
         let count = AtomicUsize::new(0);
         let mut done_meanwhile = false;
         for_each_with(
+            0,
             (0..300).collect(),
             |_: usize| {
                 count.fetch_add(1, Ordering::Relaxed);
@@ -323,6 +395,24 @@ mod tests {
         );
         assert!(done_meanwhile);
         assert_eq!(count.load(Ordering::Relaxed), 300);
+    }
+
+    #[test]
+    fn urgent_items_are_handled_once_like_the_others() {
+        for urgent in [0, 1, 3, 40, 500] {
+            for n in [1usize, 2, 5, 97, 400] {
+                let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+                for_each_with(
+                    urgent,
+                    (0..n).collect(),
+                    |i: usize| {
+                        hits[i].fetch_add(1, Ordering::Relaxed);
+                    },
+                    || {},
+                );
+                assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+            }
+        }
     }
 
     #[test]

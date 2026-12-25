@@ -16,12 +16,12 @@
 //! special treatment.
 
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::addr::{Area, SheetId, MAX_COLS, MAX_ROWS};
 use crate::ast::{Expr, Printer, SheetRef, StructuralEdit};
 use crate::bulk;
-use crate::column::Column;
+use crate::column::{Column, BLOCK};
 use crate::deps::{CellKey, Deps};
 use crate::eval::EvalCtx;
 use crate::input::parse_literal;
@@ -158,6 +158,9 @@ enum Prepared {
     Idle,
 }
 
+/// Groups that are ready to run, each with its number in its sheet.
+type Team = Vec<(usize, Ready)>;
+
 /// A group's column, out of its sheet for the length of a run.
 struct Lifted {
     g: usize,
@@ -166,97 +169,252 @@ struct Lifted {
     mirror: Option<Column>,
     /// The mirrors behind the columns the program reads.
     cols: Vec<Arc<Column>>,
+    /// Spans `(first row, rows)` whose results are in the mirror but not in
+    /// the cells yet.
+    late: Vec<(usize, usize)>,
+    /// Whether every row of the group is being recalculated.
+    whole: bool,
 }
 
 /// Works out a lifted group's rows from the top down, on this thread.
-fn fill_chain(wb: &Workbook, sid: SheetId, lifted: &mut Lifted) -> Result<bool, bulk::Bail> {
-    let Lifted {
-        ready,
-        values,
-        mirror,
-        cols,
-        ..
-    } = lifted;
-    let run = bulk::Run {
-        wb,
-        prog: &ready.prog,
-        sheet: sid,
-        col: ready.col,
-        cols: std::mem::take(cols),
-        fixed: std::mem::take(&mut ready.fixed),
-    };
-    let own = mirror.as_mut().ok_or(bulk::Bail)?;
-    bulk::compute_chain(&run, ready.lo as usize, ready.hi as usize, own, values)?;
-    Ok(true)
-}
-
-/// Works out a lifted group's rows a block at a time on all cores, each
-/// core writing its own stretch of the column and of its mirror. The
-/// calling thread does `meanwhile` first and then joins in. Returns
-/// whether every result was a number.
-fn fill_blocks(
-    wb: &Workbook,
-    sid: SheetId,
+fn fill_chain(
+    run: &bulk::Run,
     lifted: &mut Lifted,
-    meanwhile: impl FnOnce(),
+    guesses: &[Mutex<Option<bulk::Ahead>>],
 ) -> Result<bool, bulk::Bail> {
     let Lifted {
         ready,
         values,
         mirror,
-        cols,
+        late,
         ..
     } = lifted;
-    let (lo, hi) = (ready.lo as usize, ready.hi as usize);
-    let run = bulk::Run {
-        wb,
-        prog: &ready.prog,
-        sheet: sid,
-        col: ready.col,
-        cols: std::mem::take(cols),
-        fixed: std::mem::take(&mut ready.fixed),
+    let own = mirror.as_mut().ok_or(bulk::Bail)?;
+    let lo = ready.lo as usize;
+    // What another core has added up for the block that starts at a row.
+    let ahead = |first: usize| {
+        guesses
+            .get(first / BLOCK - lo / BLOCK)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     };
-    let spans = bulk::blocks(lo, hi);
-    let mut slots: Vec<Option<Result<bool, bulk::Bail>>> = (0..spans.len()).map(|_| None).collect();
-    let mut cells = &mut values[lo..=hi];
-    let mut parts = mirror
-        .as_mut()
-        .map(|m| (&mut m.nums[lo..=hi], &mut m.kinds[lo..=hi]));
-    type Piece<'p> = (
-        &'p mut Option<Result<bool, bulk::Bail>>,
-        usize,
-        &'p mut [Value],
-        Option<(&'p mut [f64], &'p mut [u8])>,
-    );
-    let mut items: Vec<Piece<'_>> = Vec::with_capacity(spans.len());
-    for (slot, &(first, n)) in slots.iter_mut().zip(&spans) {
-        let (c, c_rest) = cells.split_at_mut(n);
-        cells = c_rest;
-        let mine = parts.take().map(|(x, k)| {
-            let (x, x_rest) = x.split_at_mut(n);
-            let (k, k_rest) = k.split_at_mut(n);
-            parts = Some((x_rest, k_rest));
-            (x, k)
-        });
-        items.push((slot, first, c, mine));
+    bulk::compute_chain(run, lo, ready.hi as usize, own, values, late, &ahead)
+}
+
+/// Blocks of a running total for another core to add up, ahead of the
+/// thread that works down the column (see `bulk::sum_ahead`).
+struct AheadItem<'p> {
+    run: &'p bulk::Run<'p>,
+    slots: &'p [Mutex<Option<bulk::Ahead>>],
+    blocks: AheadBatch,
+}
+
+/// Blocks to add up ahead: for each, `(slot, first row, rows, the total
+/// taken to stand above it)`.
+type AheadBatch = Vec<(usize, usize, usize, f64)>;
+
+/// For a running total that is recalculated from its first row to its
+/// last: the blocks other cores can add up ahead, each with what the row
+/// above it holds now, in batches of a few.
+fn plan_ahead(lifted: &Lifted) -> Vec<AheadBatch> {
+    let (lo, hi) = (lifted.ready.lo as usize, lifted.ready.hi as usize);
+    let Some(mirror) = lifted.mirror.as_ref() else {
+        return Vec::new();
+    };
+    if !lifted.whole
+        || !lifted.ready.prog.adds_up()
+        || hi - lo + 1 < PARALLEL_ROWS
+        || crate::pool::width() < 2
+    {
+        return Vec::new();
     }
-    let work = |(slot, first, cells, mirror): Piece<'_>| {
-        *slot = Some(
-            bulk::compute_block(&run, first, cells.len())
-                .map(|block| bulk::write_block(block, cells, mirror)),
-        );
+    let mut blocks = Vec::new();
+    for (slot, (first, n)) in bulk::blocks(lo, hi).into_iter().enumerate() {
+        let start = match first.checked_sub(1).map(|r| mirror.kind(r)) {
+            Some(crate::column::NUM) => mirror.nums[first - 1],
+            Some(crate::column::EMPTY) | None => 0.0,
+            _ => continue,
+        };
+        blocks.push((slot, first, n, start));
+    }
+    let per = blocks.len().div_ceil(16).max(1);
+    blocks.chunks(per).map(|batch| batch.to_vec()).collect()
+}
+
+/// Writes into the cells the numbers that a run from the top down left in
+/// the mirror only, on all cores.
+fn write_late(lifted: &mut Lifted) {
+    let Some(mirror) = lifted.mirror.as_ref() else {
+        return;
     };
-    if hi - lo + 1 >= PARALLEL_ROWS {
-        crate::pool::for_each_with(items, work, meanwhile);
+    let late = std::mem::take(&mut lifted.late);
+    let mut items: Vec<(&mut [Value], &[f64])> = Vec::with_capacity(late.len());
+    let mut rest: &mut [Value] = &mut lifted.values[..];
+    let (mut at, mut rows) = (0usize, 0usize);
+    // The spans come in order and do not overlap.
+    for (first, n) in late {
+        let (_, tail) = rest.split_at_mut(first - at);
+        let (mine, tail) = tail.split_at_mut(n);
+        rest = tail;
+        at = first + n;
+        rows += n;
+        items.push((mine, &mirror.nums[first..first + n]));
+    }
+    let write = |(cells, nums): (&mut [Value], &[f64])| {
+        for (cell, x) in cells.iter_mut().zip(nums) {
+            if !matches!(cell, Value::Number(old) if old.to_bits() == x.to_bits()) {
+                *cell = Value::Number(*x);
+            }
+        }
+    };
+    if rows >= PARALLEL_ROWS {
+        crate::pool::for_each(items, write);
+    } else {
+        items.into_iter().for_each(write);
+    }
+}
+
+/// What a single formula evaluated away from the main loop came to: its
+/// value, what it read that was still waiting, and whether it used arrays.
+type Evaluated = (Value, Vec<CellKey>, bool);
+
+/// Works out the rows of several lifted groups a piece at a time on all
+/// cores, each core writing its own stretch of a column and of its mirror,
+/// and evaluates the single formulas `singles` beside them. The calling
+/// thread does `meanwhile` first and then joins in. For each group,
+/// returns whether every result was a number; for each single formula,
+/// what it came to.
+fn fill_blocks(
+    wb: &Workbook,
+    sid: SheetId,
+    lifted: &mut [Lifted],
+    singles: &[CellKey],
+    ahead: Vec<AheadItem<'_>>,
+    meanwhile: impl FnOnce(),
+) -> (Vec<Result<bool, bulk::Bail>>, Vec<Option<Evaluated>>) {
+    type Slot = Option<Result<bool, bulk::Bail>>;
+    enum Work<'p> {
+        Piece {
+            slot: &'p mut Slot,
+            which: usize,
+            first: usize,
+            cells: &'p mut [Value],
+            mirror: Option<(&'p mut [f64], &'p mut [u8])>,
+        },
+        Single(&'p mut Option<Evaluated>, CellKey),
+        Ahead(AheadItem<'p>),
+    }
+    let spans: Vec<Vec<(usize, usize)>> = lifted
+        .iter()
+        .map(|l| {
+            bulk::pieces(
+                l.ready.lo as usize,
+                l.ready.hi as usize,
+                l.ready.prog.piece_rows(),
+            )
+        })
+        .collect();
+    let mut slots: Vec<Vec<Slot>> = spans
+        .iter()
+        .map(|s| (0..s.len()).map(|_| None).collect())
+        .collect();
+    let mut found: Vec<Option<Evaluated>> = (0..singles.len()).map(|_| None).collect();
+    let mut runs: Vec<bulk::Run> = Vec::with_capacity(lifted.len());
+    let mut items: Vec<Work<'_>> = Vec::new();
+    // First what the calling thread is waiting for, then the single
+    // formulas, each of which is one large item.
+    let urgent = ahead.len() + singles.len();
+    items.extend(ahead.into_iter().map(Work::Ahead));
+    for (slot, key) in found.iter_mut().zip(singles) {
+        items.push(Work::Single(slot, *key));
+    }
+    let mut rows = 0usize;
+    for (which, ((l, spans), slots)) in lifted
+        .iter_mut()
+        .zip(&spans)
+        .zip(slots.iter_mut())
+        .enumerate()
+    {
+        let Lifted {
+            ready,
+            values,
+            mirror,
+            cols,
+            ..
+        } = l;
+        let (lo, hi) = (ready.lo as usize, ready.hi as usize);
+        rows += hi - lo + 1;
+        let fixed = std::mem::take(&mut ready.fixed);
+        runs.push(bulk::Run {
+            wb,
+            prog: &ready.prog,
+            sheet: sid,
+            col: ready.col,
+            cols: std::mem::take(cols),
+            fixed,
+        });
+        let mut cells = &mut values[lo..=hi];
+        let mut parts = mirror
+            .as_mut()
+            .map(|m| (&mut m.nums[lo..=hi], &mut m.kinds[lo..=hi]));
+        for (slot, &(first, n)) in slots.iter_mut().zip(spans) {
+            let (c, c_rest) = cells.split_at_mut(n);
+            cells = c_rest;
+            let mine = parts.take().map(|(x, k)| {
+                let (x, x_rest) = x.split_at_mut(n);
+                let (k, k_rest) = k.split_at_mut(n);
+                parts = Some((x_rest, k_rest));
+                (x, k)
+            });
+            items.push(Work::Piece {
+                slot,
+                which,
+                first,
+                cells: c,
+                mirror: mine,
+            });
+        }
+    }
+    let work = |item: Work<'_>| match item {
+        Work::Piece {
+            slot,
+            which,
+            first,
+            cells,
+            mirror,
+        } => {
+            *slot = Some(
+                bulk::compute_block(&runs[which], first, cells.len())
+                    .map(|block| bulk::write_block(block, cells, mirror)),
+            );
+        }
+        Work::Single(slot, key) => *slot = Some(wb.eval_cell(key)),
+        Work::Ahead(item) => {
+            for (slot, first, n, start) in item.blocks {
+                if let Some(sums) = bulk::sum_ahead(item.run, first, n, start) {
+                    *item.slots[slot].lock().unwrap_or_else(|p| p.into_inner()) = Some(sums);
+                }
+            }
+        }
+    };
+    if rows >= PARALLEL_ROWS || urgent > 0 {
+        crate::pool::for_each_with(urgent, items, work, meanwhile);
     } else {
         meanwhile();
         items.into_iter().for_each(work);
     }
-    let mut all_numbers = true;
-    for slot in slots {
-        all_numbers &= slot.unwrap_or(Err(bulk::Bail))?;
-    }
-    Ok(all_numbers)
+    let outcomes = slots
+        .into_iter()
+        .map(|slots| {
+            let mut all_numbers = true;
+            for slot in slots {
+                all_numbers &= slot.unwrap_or(Err(bulk::Bail))?;
+            }
+            Ok(all_numbers)
+        })
+        .collect();
+    (outcomes, found)
 }
 
 /// A spreadsheet document.
@@ -273,6 +431,9 @@ pub struct Workbook {
     all_dirty: bool,
     /// For each column, the groups whose rows read it.
     readers: FxHashMap<(SheetId, u32), Vec<Reader>>,
+    /// For each column, the groups (sheet and group) whose programs contain
+    /// the formula of a group in that column.
+    inliners: FxHashMap<(SheetId, u32), Vec<(SheetId, usize)>>,
     /// Formulas put since the last recalculation. They are neither in the
     /// dependency index nor in a group until `regroup` settles them.
     pending: Vec<CellKey>,
@@ -281,6 +442,9 @@ pub struct Workbook {
     group_min: u32,
     /// Results of groups recalculated so far that `flush` has yet to put in the cells.
     unstored: Vec<Unstored>,
+    /// During a recalculation: the single formulas waiting that each read a
+    /// great many cells.
+    weighty: Vec<CellKey>,
     /// The formulas registered one by one, listed when a full recalculation needs them.
     scalars: Option<Vec<CellKey>>,
     clock: Option<f64>,
@@ -352,10 +516,12 @@ impl Workbook {
             seeds: Vec::new(),
             all_dirty: false,
             readers: FxHashMap::default(),
+            inliners: FxHashMap::default(),
             pending: Vec::new(),
             all_pending: false,
             group_min: GROUP_MIN,
             unstored: Vec::new(),
+            weighty: Vec::new(),
             scalars: None,
             clock: None,
             rng: AtomicU64::new(0x2545_F491_4F6C_DD1D),
@@ -1188,6 +1354,7 @@ impl Workbook {
         self.deps.clear();
         self.volatile.clear();
         self.readers.clear();
+        self.inliners.clear();
         self.seeds.clear();
         self.pending.clear();
         self.scalars = None;
@@ -1401,12 +1568,22 @@ impl Workbook {
                     drow: s.drow,
                 });
         }
+        for column in &prog.inlined {
+            self.inliners.entry(*column).or_default().push((sid, id));
+        }
         true
     }
 
-    /// Forgets a group. Its cells are left as formulas that are neither
-    /// registered nor grouped; the caller decides what becomes of them.
-    fn remove_group(&mut self, si: usize, id: usize) -> Option<bulk::Group> {
+    /// Forgets a group and takes it out of every index. Its cells are left
+    /// as formulas that are neither registered nor grouped. Returned with
+    /// it are the groups that wrote this group's formula out inside their
+    /// own programs: they no longer say what the cells say, and the caller
+    /// has to do away with them too.
+    fn unlink_group(
+        &mut self,
+        si: usize,
+        id: usize,
+    ) -> Option<(bulk::Group, Vec<(SheetId, usize)>)> {
         let sid = self.sheets[si].id;
         let group = self.sheets[si].groups.remove(id)?;
         for a in &group.prog.fixed_areas {
@@ -1420,14 +1597,41 @@ impl Workbook {
                 }
             }
         }
+        for column in &group.prog.inlined {
+            if let Some(list) = self.inliners.get_mut(column) {
+                list.retain(|d| *d != (sid, id));
+                if list.is_empty() {
+                    self.inliners.remove(column);
+                }
+            }
+        }
+        let dependents = self.inliners.remove(&(sid, group.col)).unwrap_or_default();
+        Some((group, dependents))
+    }
+
+    /// Forgets a group, and with it the groups whose programs contain its
+    /// formula. The cells of those are settled afresh at the next
+    /// recalculation (their values stand: only the grouping is redone).
+    fn remove_group(&mut self, si: usize, id: usize) -> Option<bulk::Group> {
+        let (group, dependents) = self.unlink_group(si, id)?;
+        for (sheet, dependent) in dependents {
+            if let Some(sj) = self.index_of(sheet) {
+                if let Some(theirs) = self.remove_group(sj, dependent) {
+                    self.pending
+                        .extend((theirs.r0..=theirs.r1).map(|r| (sheet, r, theirs.col)));
+                }
+            }
+        }
         Some(group)
     }
 
-    /// Turns a group back into single formulas. The rows that were waiting
-    /// to be recalculated are flagged and appended to `order`.
+    /// Turns a group back into single formulas, in the middle of a
+    /// recalculation. The rows that were waiting to be recalculated are
+    /// flagged and appended to `order`. Groups whose programs contain this
+    /// group's formula go the same way.
     fn dissolve_group(&mut self, si: usize, id: usize, order: &mut Vec<CellKey>) {
         let sid = self.sheets[si].id;
-        let Some(group) = self.remove_group(si, id) else {
+        let Some((group, dependents)) = self.unlink_group(si, id) else {
             return;
         };
         for r in group.r0..=group.r1 {
@@ -1441,12 +1645,17 @@ impl Workbook {
                 }
             }
         }
+        for (sheet, dependent) in dependents {
+            if let Some(sj) = self.index_of(sheet) {
+                self.dissolve_group(sj, dependent, order);
+            }
+        }
     }
 
     /// Settles the formulas put since the last recalculation: runs of
     /// filled-down formulas become groups, the rest are registered singly.
     fn regroup(&mut self) {
-        let keys: Vec<CellKey> = if self.all_pending {
+        let mut keys: Vec<CellKey> = if self.all_pending {
             self.pending.clear();
             let mut all = Vec::new();
             for s in &self.sheets {
@@ -1459,35 +1668,46 @@ impl Workbook {
             std::mem::take(&mut self.pending)
         };
         self.all_pending = false;
-        for (sid, row, col) in keys {
-            let Some(si) = self.index_of(sid) else {
-                continue;
-            };
-            if !self.is_unsettled(si, row, col) {
-                continue;
-            }
-            let prog = if self.group_min == 0 {
-                None
-            } else {
-                self.sheets[si]
-                    .formula(row, col)
-                    .and_then(|f| bulk::compile(self, &f.expr, sid, row, col))
-            };
-            let Some(prog) = prog else {
-                self.register(si, row, col);
-                continue;
-            };
-            let (top, bottom) = self.run_of(si, row, col);
-            if bottom - top + 1 >= self.group_min && self.form_group(si, col, top, bottom, prog) {
-                continue;
-            }
-            // Too short a run: settle all of it now, so that it is not walked
-            // again for each of its cells.
-            for r in top..=bottom {
-                if self.is_unsettled(si, r, col) {
-                    self.register(si, r, col);
+        // Forming a group can undo others (those that contain the formula
+        // of the cells it takes over), whose cells then wait in turn.
+        while !keys.is_empty() {
+            for (sid, row, col) in keys {
+                let Some(si) = self.index_of(sid) else {
+                    continue;
+                };
+                if !self.is_unsettled(si, row, col) {
+                    continue;
+                }
+                let compiles = self.group_min > 0
+                    && self.sheets[si].formula(row, col).is_some_and(|f| {
+                        bulk::compile(self, &f.expr, sid, row, col, (row, row)).is_some()
+                    });
+                if !compiles {
+                    self.register(si, row, col);
+                    continue;
+                }
+                let (top, bottom) = self.run_of(si, row, col);
+                if bottom - top + 1 >= self.group_min {
+                    // Compiled for the whole run this time: only now is it
+                    // known which other columns' formulas it can contain.
+                    let prog = self.sheets[si]
+                        .formula(top, col)
+                        .and_then(|f| bulk::compile(self, &f.expr, sid, top, col, (top, bottom)));
+                    if let Some(prog) = prog {
+                        if self.form_group(si, col, top, bottom, prog) {
+                            continue;
+                        }
+                    }
+                }
+                // Too short a run: settle all of it now, so that it is not
+                // walked again for each of its cells.
+                for r in top..=bottom {
+                    if self.is_unsettled(si, r, col) {
+                        self.register(si, r, col);
+                    }
                 }
             }
+            keys = std::mem::take(&mut self.pending);
         }
     }
 
@@ -1893,6 +2113,7 @@ impl Workbook {
     /// of the sheet for the length of a run: the rest of the workbook is
     /// then only read, and each core can fill its own stretch of both.
     fn lift(&mut self, si: usize, g: usize, ready: Ready) -> Lifted {
+        let _t = crate::trace::span(|| "  - take columns out".to_string());
         let sid = self.sheets[si].id;
         let cols = self.source_mirrors(sid, &ready);
         let values = std::mem::take(&mut self.sheets[si].cols[ready.col as usize].values);
@@ -1904,12 +2125,18 @@ impl Workbook {
         if let Some(m) = mirror.as_mut() {
             m.reserve_rows(ready.hi as usize + 1);
         }
+        let whole = self.sheets[si]
+            .groups
+            .get(g)
+            .is_some_and(|group| group.r0 == ready.lo && group.r1 == ready.hi);
         Lifted {
             g,
             ready,
             values,
             mirror,
             cols,
+            late: Vec::new(),
+            whole,
         }
     }
 
@@ -1923,6 +2150,11 @@ impl Workbook {
         outcome: Result<bool, bulk::Bail>,
         order: &mut Vec<CellKey>,
     ) -> usize {
+        let _t = crate::trace::span(|| "  - put columns back".to_string());
+        let mut lifted = lifted;
+        if outcome.is_ok() && !lifted.late.is_empty() {
+            write_late(&mut lifted);
+        }
         let Lifted {
             g,
             ready,
@@ -1936,7 +2168,10 @@ impl Workbook {
                 // A chain keeps its mirror up row by row; otherwise only a
                 // column of numbers has been mirrored.
                 if let Some(mut m) = mirror {
-                    if ready.prog.chain || numbers {
+                    if numbers {
+                        m.recount_numbers(ready.lo as usize, ready.hi as usize);
+                        self.sheets[si].set_column(ready.col, m);
+                    } else if ready.prog.chain {
                         m.recount(ready.lo as usize, ready.hi as usize);
                         self.sheets[si].set_column(ready.col, m);
                     }
@@ -1951,16 +2186,18 @@ impl Workbook {
         }
     }
 
-    /// A column worked out from the top down that is ready to run and has
-    /// nothing to do with the group `ready`: it can run on this thread
-    /// while the other cores work on that group.
-    fn partner(
+    /// The other groups of the sheet that are ready to run and have nothing
+    /// to do with the group `ready` or with one another: they can all be
+    /// worked out in the same go. Returned apart are those that go block
+    /// by block on all cores, like `ready`, and those that go from the top
+    /// down, which the calling thread works out meanwhile.
+    fn teammates(
         &mut self,
         si: usize,
         g: usize,
         ready: &Ready,
         order: &mut Vec<CellKey>,
-    ) -> Option<(usize, Ready)> {
+    ) -> (Team, Team) {
         let sid = self.sheets[si].id;
         let reads = |prog: &bulk::Program, col: u32| {
             prog.reads.iter().any(|s| s.sheet == sid && s.col == col)
@@ -1969,21 +2206,28 @@ impl Workbook {
                     .iter()
                     .any(|a| a.sheet == sid && a.c1 <= col && col <= a.c2)
         };
+        let mut chosen: Vec<(u32, Arc<bulk::Program>)> = vec![(ready.col, ready.prog.clone())];
+        let (mut blocks, mut chains) = (Vec::new(), Vec::new());
         for other in self.sheets[si].groups.waiting.clone() {
-            if other == g {
+            if other == g || blocks.len() >= 16 {
                 continue;
             }
             let Some((col, prog)) = self.sheets[si]
                 .groups
                 .get(other)
-                .filter(|group| group.prog.chain)
                 .map(|group| (group.col, group.prog.clone()))
             else {
                 continue;
             };
-            // Both columns are out of the sheet while they run, so neither
-            // may read the other.
-            if reads(&prog, ready.col) || reads(&ready.prog, col) {
+            if (prog.reads_cells && !prog.chain) || (prog.chain && chains.len() >= 4) {
+                continue;
+            }
+            // All of these columns are out of the sheet while they run, so
+            // none may read another.
+            if chosen
+                .iter()
+                .any(|(c, p)| *c == col || reads(&prog, *c) || reads(p, col))
+            {
                 continue;
             }
             let mut prepared = self.prepare_group(si, other);
@@ -2003,10 +2247,15 @@ impl Workbook {
                 }
             }
             if let Prepared::Ready(theirs) = prepared {
-                return Some((other, theirs));
+                chosen.push((col, prog.clone()));
+                if prog.chain {
+                    chains.push((other, theirs));
+                } else {
+                    blocks.push((other, theirs));
+                }
             }
         }
-        None
+        (blocks, chains)
     }
 
     /// Evaluates a single formula on the spot if everything it reads is up
@@ -2027,17 +2276,154 @@ impl Workbook {
         true
     }
 
-    /// Recalculates the waiting rows of a group in bulk. `Err` lists what
-    /// has to be recalculated first. A group whose formula turns out to
-    /// need something a program cannot do is dissolved into single
-    /// formulas, which the caller then finds waiting.
+    /// Which of the groups about to run something else is waiting for: a
+    /// group that is not ready yet, or a single formula that reads a great
+    /// many cells. Those go first, so that what waits for them can then
+    /// run beside the rest.
+    fn wanted(
+        &self,
+        si: usize,
+        members: &[(usize, Ready)],
+        chains: &[(usize, Ready)],
+    ) -> Vec<bool> {
+        let sid = self.sheets[si].id;
+        let mut wanted = vec![false; members.len()];
+        for &other in &self.sheets[si].groups.waiting {
+            if members.iter().chain(chains).any(|(g, _)| *g == other) {
+                continue;
+            }
+            let Some(prog) = self.sheets[si].groups.get(other).map(|group| &group.prog) else {
+                continue;
+            };
+            if prog.reads_cells && !prog.chain {
+                // It runs on its own whenever it runs.
+                continue;
+            }
+            for (k, (_, ready)) in members.iter().enumerate() {
+                let col = ready.col;
+                wanted[k] |= prog.reads.iter().any(|s| s.sheet == sid && s.col == col)
+                    || prog
+                        .fixed_areas
+                        .iter()
+                        .any(|a| a.sheet == sid && a.c1 <= col && col <= a.c2);
+            }
+        }
+        for &key in &self.weighty {
+            if !self.is_weighty(key) {
+                continue;
+            }
+            let Some(f) = self.cell_at(key).and_then(|c| c.formula) else {
+                continue;
+            };
+            for (k, (_, ready)) in members.iter().enumerate() {
+                let col = ready.col;
+                wanted[k] |= f
+                    .precedents
+                    .iter()
+                    .any(|a| a.sheet == sid && a.c1 <= col && col <= a.c2);
+            }
+        }
+        wanted
+    }
+
+    /// The single formulas that read a great many cells and can be
+    /// evaluated right now, beside the groups about to run: everything
+    /// they read is up to date, and none of it is in a column that is out
+    /// of the sheet during the run (`out`).
+    fn ready_singles(&self, si: usize, out: &[u32]) -> Vec<CellKey> {
+        let sid = self.sheets[si].id;
+        let mut keys = Vec::new();
+        for &key in &self.weighty {
+            if keys.len() >= 16 {
+                break;
+            }
+            if !self.is_weighty(key) {
+                continue;
+            }
+            let Some(f) = self.cell_at(key).and_then(|c| c.formula) else {
+                continue;
+            };
+            let reads_out = f
+                .precedents
+                .iter()
+                .any(|a| a.sheet == sid && out.iter().any(|c| a.c1 <= *c && *c <= a.c2));
+            if reads_out {
+                continue;
+            }
+            let mut waiting = Vec::new();
+            for a in &f.precedents {
+                self.waiting_cells(
+                    a.sheet,
+                    a.r1,
+                    a.c1,
+                    a.r2,
+                    a.c2,
+                    (usize::MAX, usize::MAX),
+                    &mut waiting,
+                );
+                if !waiting.is_empty() {
+                    break;
+                }
+            }
+            if waiting.is_empty() {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// Stores what single formulas evaluated side by side came to. A
+    /// result is kept only if its formula read nothing that was still
+    /// waiting; the others stay as they were, for the main loop. Returns
+    /// how many were kept.
+    fn keep_singles(
+        &mut self,
+        keys: &[CellKey],
+        found: Vec<Option<Evaluated>>,
+        order: &mut Vec<CellKey>,
+    ) -> usize {
+        let mut kept = 0;
+        for (key, slot) in keys.iter().zip(found) {
+            let Some((value, blocked, array)) = slot else {
+                break;
+            };
+            if matches!(value, Value::Array(_)) {
+                // It would spill, which changes cells the others may have read.
+                break;
+            }
+            if !blocked.is_empty() {
+                continue;
+            }
+            kept += 1;
+            if let Some(f) = self.formula_at_mut(*key) {
+                f.array = array;
+            }
+            self.store(*key, value, order);
+        }
+        kept
+    }
+
+    /// Recalculates the waiting rows of a group in bulk, together with
+    /// whatever else is ready and independent of it: other groups of its
+    /// sheet, a column worked out from the top down (on the calling
+    /// thread, while the other cores work), single formulas that read a
+    /// great many cells. If something is waiting for only some of these
+    /// groups, those alone are run, and the caller comes back for the
+    /// rest: what was waiting can then run beside it. `Err` lists what has
+    /// to be recalculated first. A group whose formula turns out to need
+    /// something a program cannot do is dissolved into single formulas,
+    /// which the caller then finds waiting. Returns the formulas done.
     fn run_group(
         &mut self,
         si: usize,
         g: usize,
         order: &mut Vec<CellKey>,
     ) -> Result<usize, Vec<CellKey>> {
-        let ready = match self.prepare_group(si, g) {
+        let prepared = {
+            let _t = crate::trace::span(|| "  - check what a group reads".to_string());
+            self.prepare_group(si, g)
+        };
+        let ready = match prepared {
             Prepared::Ready(ready) => ready,
             Prepared::Waits(blocked) => return Err(blocked),
             Prepared::Unfit => {
@@ -2048,54 +2434,157 @@ impl Workbook {
         };
         let sid = self.sheets[si].id;
         let rows = (ready.hi - ready.lo) as usize + 1;
-        let _t = crate::trace::span(|| {
-            format!(
-                "column {}{}: {rows} rows",
-                crate::addr::col_name(ready.col),
-                if ready.prog.chain { " (top-down)" } else { "" }
-            )
-        });
         if ready.prog.reads_cells && !ready.prog.chain {
+            let _t = crate::trace::span(|| {
+                format!("column {}: {rows} rows", crate::addr::col_name(ready.col))
+            });
             return Ok(self.run_buffered(si, g, ready, order));
         }
-        let partner = if !ready.prog.chain && rows >= PARALLEL_ROWS {
-            self.partner(si, g, &ready, order)
+        let large = rows >= PARALLEL_ROWS;
+        let (members, chains) = if ready.prog.chain {
+            // From the top down, on this thread; the other cores can only
+            // take single formulas along.
+            (Vec::new(), vec![(g, ready)])
         } else {
-            None
+            let (team, chains) = if large {
+                let _t = crate::trace::span(|| "  - find groups to run together".to_string());
+                self.teammates(si, g, &ready, order)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let mut members = vec![(g, ready)];
+            members.extend(team);
+            (members, chains)
         };
-        let mut first = self.lift(si, g, ready);
-        let mut second = partner.map(|(other, theirs)| self.lift(si, other, theirs));
+        let wanted = if large {
+            self.wanted(si, &members, &chains)
+        } else {
+            Vec::new()
+        };
+        let (members, chains, singles) = if wanted.iter().any(|w| *w) && !wanted.iter().all(|w| *w)
+        {
+            // Only what something is waiting for, this time.
+            let first: Vec<(usize, Ready)> = members
+                .into_iter()
+                .zip(&wanted)
+                .filter(|(_, wanted)| **wanted)
+                .map(|(member, _)| member)
+                .collect();
+            (first, Vec::new(), Vec::new())
+        } else {
+            let out: Vec<u32> = members
+                .iter()
+                .chain(&chains)
+                .map(|(_, ready)| ready.col)
+                .collect();
+            let singles = if large {
+                self.ready_singles(si, &out)
+            } else {
+                Vec::new()
+            };
+            (members, chains, singles)
+        };
+        if !singles.is_empty() {
+            // A single formula reads cells: the results so far go there first.
+            self.flush();
+        }
+        let mut blocks: Vec<Lifted> = Vec::with_capacity(members.len());
+        for (member, theirs) in members {
+            blocks.push(self.lift(si, member, theirs));
+        }
+        let mut chained: Vec<Lifted> = Vec::with_capacity(chains.len());
+        for (other, theirs) in chains {
+            chained.push(self.lift(si, other, theirs));
+        }
+        let _t = crate::trace::span(|| {
+            let names: Vec<String> = blocks
+                .iter()
+                .map(|l| crate::addr::col_name(l.ready.col))
+                .collect();
+            let also = match (chained.len(), singles.len()) {
+                (0, 0) => "",
+                (_, 0) => ", a top-down column alongside",
+                (0, _) => ", single formulas alongside",
+                _ => ", a top-down column and single formulas alongside",
+            };
+            if names.is_empty() {
+                return match singles.len() {
+                    0 => "a top-down column".to_string(),
+                    _ => "a top-down column, single formulas alongside".to_string(),
+                };
+            }
+            format!("columns {}{also}", names.join(", "))
+        });
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let wb: &Workbook = self;
-            if first.ready.prog.chain {
-                return (fill_chain(wb, sid, &mut first), None);
+            // What each column that goes from the top down needs to run,
+            // apart from the column itself.
+            let progs: Vec<Arc<bulk::Program>> =
+                chained.iter().map(|l| l.ready.prog.clone()).collect();
+            let runs: Vec<bulk::Run> = chained
+                .iter_mut()
+                .zip(&progs)
+                .map(|(l, prog)| bulk::Run {
+                    wb,
+                    prog,
+                    sheet: sid,
+                    col: l.ready.col,
+                    cols: std::mem::take(&mut l.cols),
+                    fixed: std::mem::take(&mut l.ready.fixed),
+                })
+                .collect();
+            // And what the other cores can add up ahead of this thread.
+            let plans: Vec<Vec<AheadBatch>> = chained.iter().map(plan_ahead).collect();
+            let guesses: Vec<Vec<Mutex<Option<bulk::Ahead>>>> = plans
+                .iter()
+                .map(|plan| {
+                    let blocks = plan.iter().map(|batch| batch.len()).sum::<usize>();
+                    let slots = plan
+                        .iter()
+                        .flatten()
+                        .map(|(slot, ..)| slot + 1)
+                        .max()
+                        .unwrap_or(0);
+                    (0..slots.max(blocks)).map(|_| Mutex::new(None)).collect()
+                })
+                .collect();
+            let mut ahead: Vec<AheadItem<'_>> = Vec::new();
+            for ((plan, run), slots) in plans.into_iter().zip(&runs).zip(&guesses) {
+                for blocks in plan {
+                    ahead.push(AheadItem { run, slots, blocks });
+                }
             }
-            let mut alongside = None;
-            let mine = fill_blocks(wb, sid, &mut first, || {
-                if let Some(lifted) = second.as_mut() {
+            let mut alongside: Vec<Result<bool, bulk::Bail>> = Vec::new();
+            let (mine, found) = fill_blocks(wb, sid, &mut blocks, &singles, ahead, || {
+                for ((lifted, run), slots) in chained.iter_mut().zip(&runs).zip(&guesses) {
                     let _t = crate::trace::span(|| {
                         format!(
-                            "column {} (top-down, alongside)",
+                            "  - column {} (top-down), meanwhile",
                             crate::addr::col_name(lifted.ready.col)
                         )
                     });
-                    alongside = Some(fill_chain(wb, sid, lifted));
+                    alongside.push(fill_chain(run, lifted, slots));
                 }
             });
-            (mine, alongside)
+            (mine, alongside, found)
         }));
         match outcome {
-            Ok((mine, alongside)) => {
-                let mut done = self.land(si, first, mine, order);
-                if let Some(lifted) = second {
-                    done += self.land(si, lifted, alongside.unwrap_or(Err(bulk::Bail)), order);
+            Ok((mine, alongside, found)) => {
+                let mut done = 0;
+                for (lifted, outcome) in blocks.into_iter().zip(mine) {
+                    done += self.land(si, lifted, outcome, order);
                 }
+                let mut alongside = alongside.into_iter();
+                for lifted in chained {
+                    let outcome = alongside.next().unwrap_or(Err(bulk::Bail));
+                    done += self.land(si, lifted, outcome, order);
+                }
+                done += self.keep_singles(&singles, found, order);
                 Ok(done)
             }
             Err(panic) => {
                 // The columns go back where they belong before the panic goes on.
-                self.sheets[si].cols[first.ready.col as usize].values = first.values;
-                if let Some(lifted) = second {
+                for lifted in blocks.into_iter().chain(chained) {
                     self.sheets[si].cols[lifted.ready.col as usize].values = lifted.values;
                 }
                 std::panic::resume_unwind(panic)
@@ -2258,6 +2747,14 @@ impl Workbook {
     }
 
     fn run(&mut self, mut order: Vec<CellKey>) -> usize {
+        // The single formulas worth a core of their own, for the groups to
+        // take along when they run.
+        self.weighty = order
+            .iter()
+            .take(512)
+            .copied()
+            .filter(|k| self.is_weighty(*k))
+            .collect();
         let mut evaluated = 0usize;
         let mut steps = 0usize;
         let limit = order.len().saturating_mul(40).saturating_add(100_000);
@@ -2313,13 +2810,12 @@ impl Workbook {
                         if batch.len() > 1 {
                             let _t =
                                 crate::trace::span(|| "single formulas, side by side".to_string());
-                            type Evaluated = (Value, Vec<CellKey>, bool);
-                            let mut slots: Vec<Option<Evaluated>> =
+                            let mut found: Vec<Option<Evaluated>> =
                                 (0..batch.len()).map(|_| None).collect();
                             {
                                 let wb: &Workbook = self;
                                 let items: Vec<_> =
-                                    slots.iter_mut().zip(batch.iter().copied()).collect();
+                                    found.iter_mut().zip(batch.iter().copied()).collect();
                                 crate::pool::for_each(
                                     items,
                                     |(slot, k): (&mut Option<Evaluated>, CellKey)| {
@@ -2327,23 +2823,7 @@ impl Workbook {
                                     },
                                 );
                             }
-                            for (k, slot) in batch.iter().zip(slots) {
-                                let Some((value, blocked, array)) = slot else {
-                                    break;
-                                };
-                                if matches!(value, Value::Array(_)) {
-                                    // It would spill, which changes cells the others may have read.
-                                    break;
-                                }
-                                if !blocked.is_empty() {
-                                    continue;
-                                }
-                                evaluated += 1;
-                                if let Some(f) = self.formula_at_mut(*k) {
-                                    f.array = array;
-                                }
-                                self.store(*k, value, &mut order);
-                            }
+                            evaluated += self.keep_singles(&batch, found, &mut order);
                             if !self.is_dirty(key) {
                                 continue;
                             }
@@ -2407,6 +2887,7 @@ impl Workbook {
             }
         }
         self.flush();
+        self.weighty.clear();
         // Only reached with cells still dirty if the safety limit tripped.
         if steps > limit {
             let leftovers: Vec<CellKey> = order

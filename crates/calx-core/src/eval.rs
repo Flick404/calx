@@ -115,6 +115,7 @@ pub fn to_bool(v: &Value) -> Result<bool, ErrorKind> {
 
 /// True when two numbers agree to the fifteen significant digits a
 /// spreadsheet works with, so that `0.1+0.2=0.3` holds.
+#[inline]
 pub fn nearly_equal(a: f64, b: f64) -> bool {
     a == b || (a - b).abs() <= a.abs().max(b.abs()) * 1e-15
 }
@@ -1031,6 +1032,7 @@ pub fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> Value {
 
 /// A sum or difference that is zero to fifteen digits is zero, so that
 /// `0.1+0.2-0.3` comes out as exactly 0.
+#[inline]
 pub(crate) fn snap(result: f64, x: f64, y: f64) -> f64 {
     if result != 0.0 && result.abs() < x.abs().max(y.abs()) * 1e-15 {
         0.0

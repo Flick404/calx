@@ -87,6 +87,19 @@ pub(crate) fn error_of(code: f64) -> ErrorKind {
     ErrorKind::ALL[(code as usize).min(ErrorKind::ALL.len() - 1)]
 }
 
+/// How many of these rows hold something other than a number.
+fn odd_in(kinds: &[u8]) -> u32 {
+    let (eights, rest) = kinds.as_chunks::<8>();
+    let mut odd = 0;
+    for eight in eights {
+        // Mostly there is nothing to count.
+        if *eight != [NUM; 8] {
+            odd += eight.iter().filter(|k| **k != NUM).count() as u32;
+        }
+    }
+    odd + rest.iter().filter(|k| **k != NUM).count() as u32
+}
+
 impl Column {
     /// Mirrors the values of a column.
     pub fn of(values: &[Value]) -> Column {
@@ -264,7 +277,22 @@ impl Column {
             let lo = b * BLOCK;
             let hi = ((b + 1) * BLOCK).min(self.kinds.len());
             if lo < hi {
-                self.odd[b] = self.kinds[lo..hi].iter().filter(|k| **k != NUM).count() as u32;
+                self.odd[b] = odd_in(&self.kinds[lo..hi]);
+            }
+        }
+    }
+
+    /// The same when every one of the rows `first..=last` was written as a
+    /// number: only the blocks they share with other rows need counting.
+    pub fn recount_numbers(&mut self, first: usize, last: usize) {
+        self.forget_search();
+        for b in first / BLOCK..=last / BLOCK {
+            let lo = b * BLOCK;
+            let hi = ((b + 1) * BLOCK).min(self.kinds.len());
+            if first <= lo && hi <= last + 1 {
+                self.odd[b] = 0;
+            } else if lo < hi {
+                self.odd[b] = odd_in(&self.kinds[lo..hi]);
             }
         }
     }

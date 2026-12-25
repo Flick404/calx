@@ -769,7 +769,8 @@ fn round_at(a: f64, decimals: usize) -> Option<f64> {
     if decimals <= 8 {
         let scaled = a * POW10[decimals];
         if scaled < 1e8 {
-            let whole = scaled.floor();
+            // Positive and small: cutting off the fraction is rounding down.
+            let whole = scaled as u64 as f64;
             let part = scaled - whole;
             if (part - 0.5).abs() > 1e-6 {
                 let up = if part > 0.5 { 1.0 } else { 0.0 };
@@ -955,28 +956,40 @@ fn push_short_decimal(out: &mut String, n: f64) -> bool {
     }
     for (places, scale) in POW10.iter().enumerate().take(5).skip(1) {
         // The number without its point, if it has just this many places.
-        let whole = (a * scale).round();
-        if whole / scale != a {
+        let scaled = a * scale;
+        let whole = (scaled + 0.5) as u64;
+        let w = whole as f64;
+        // Nowhere near a whole number: more places than this. Otherwise
+        // the division settles it (it is the slow part, so not for every
+        // candidate).
+        if (scaled - w).abs() > w * 1e-12 || w / scale != a {
             continue;
         }
-        let mut digits = [b'0'; 20];
-        let mut at = digits.len();
-        let mut rest = whole as u64;
-        let mut count = 0;
-        while rest > 0 || count <= places {
+        // Written from the right into one buffer and appended in one go.
+        let mut text = [b'0'; 24];
+        let mut at = text.len();
+        let mut rest = whole;
+        for _ in 0..places {
             at -= 1;
-            digits[at] = b'0' + (rest % 10) as u8;
+            text[at] = b'0' + (rest % 10) as u8;
             rest /= 10;
-            count += 1;
         }
-        let point = digits.len() - places;
+        at -= 1;
+        text[at] = b'.';
+        loop {
+            at -= 1;
+            text[at] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
         if n < 0.0 {
-            out.push('-');
+            at -= 1;
+            text[at] = b'-';
         }
-        // Only ASCII digits were written.
-        out.push_str(std::str::from_utf8(&digits[at..point]).unwrap_or("0"));
-        out.push('.');
-        out.push_str(std::str::from_utf8(&digits[point..]).unwrap_or("0"));
+        // Only ASCII was written.
+        out.push_str(std::str::from_utf8(&text[at..]).unwrap_or("0"));
         return true;
     }
     false
@@ -996,11 +1009,11 @@ fn push_whole(out: &mut String, n: i64) {
         }
     }
     if n < 0 {
-        out.push('-');
+        i -= 1;
+        buf[i] = b'-';
     }
-    for d in &buf[i..] {
-        out.push(*d as char);
-    }
+    // Only ASCII was written.
+    out.push_str(std::str::from_utf8(&buf[i..]).unwrap_or("0"));
 }
 
 /// [`number_to_text`] the long way round, digit by digit. The quick path

@@ -78,6 +78,8 @@ pub(crate) enum Op {
     },
     /// `a & b & c …`, joined in one go.
     Concat(Vec<usize>),
+    /// What a cell holding this result shows: an empty result shows as zero.
+    Settle(usize),
     Call {
         spec: &'static FuncSpec,
         args: Vec<Arg>,
@@ -109,6 +111,33 @@ pub(crate) struct Program {
     /// For a chain of the form `above ± x` or `above * x`: the operator, the
     /// register of `x`, and whether the cell above is the left operand.
     running: Option<(BinOp, usize, bool)>,
+    /// The columns whose own filled-down formulas are written out inside
+    /// this program (see `Compiler::inline`). If the group in one of them
+    /// changes, this program no longer says what the cells say.
+    pub inlined: Vec<(SheetId, u32)>,
+}
+
+impl Program {
+    /// True for a plain running total, `above + something`.
+    pub fn adds_up(&self) -> bool {
+        self.chain && matches!(self.running, Some((BinOp::Add, _, _)))
+    }
+
+    /// How many rows to hand a core at a time. Building text takes long
+    /// enough for a slow core to hold everybody up with a whole block;
+    /// much smaller pieces cost more in setting up than they save (timed
+    /// at 64 to 1024 rows: half a block was the quickest).
+    pub fn piece_rows(&self) -> usize {
+        let slow = self
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Concat(_) | Op::Call { .. }));
+        if slow {
+            BLOCK / 2
+        } else {
+            BLOCK
+        }
+    }
 }
 
 /// Functions whose result depends on where the formula sits or on something
@@ -231,6 +260,11 @@ pub(crate) fn same_shape(a: &Expr, ar: u32, b: &Expr, br: u32) -> bool {
 }
 
 struct Compiler<'a> {
+    /// The first and last row of the group being compiled for.
+    rows: (u32, u32),
+    /// Whether the formulas of other columns may be written out in this one.
+    may_inline: bool,
+    inlined: Vec<(SheetId, u32)>,
     wb: &'a Workbook,
     sheet: SheetId,
     row: u32,
@@ -252,12 +286,34 @@ pub(crate) fn compile(
     sheet: SheetId,
     row: u32,
     col: u32,
+    rows: (u32, u32),
+) -> Option<Program> {
+    let prog = compile_with(wb, expr, sheet, row, col, rows, true)?;
+    if prog.chain && !prog.inlined.is_empty() {
+        // A column worked out from the top down goes row by row on one
+        // core: it is better off reading what the other columns hold.
+        return compile_with(wb, expr, sheet, row, col, rows, false);
+    }
+    Some(prog)
+}
+
+fn compile_with(
+    wb: &Workbook,
+    expr: &Expr,
+    sheet: SheetId,
+    row: u32,
+    col: u32,
+    rows: (u32, u32),
+    may_inline: bool,
 ) -> Option<Program> {
     let mut c = Compiler {
         wb,
         sheet,
         row,
         col,
+        rows,
+        may_inline,
+        inlined: Vec::new(),
         ops: Vec::new(),
         on_self: Vec::new(),
         sources: Vec::new(),
@@ -315,6 +371,7 @@ pub(crate) fn compile(
         on_self: c.on_self,
         chain: c.chain,
         running,
+        inlined: c.inlined,
     })
 }
 
@@ -363,6 +420,138 @@ impl Compiler<'_> {
                 self.sources.len() - 1
             }
         }
+    }
+
+    /// A reference to a cell of another filled-down column, `drow` rows
+    /// away: instead of reading that column, write its formula out here.
+    /// The group then depends only on what that formula reads, so the two
+    /// columns can be worked out at the same time instead of one after the
+    /// other. Returns the register holding what the cell shows, or `None`
+    /// if the cell is not part of a group that can be written out.
+    fn inline(&mut self, sheet: SheetId, col: u32, drow: i64) -> Option<usize> {
+        // Only on the formula's own sheet: the parts of the other formula
+        // that are the same in every row are worked out as if they stood
+        // here, and a reference without a sheet name means this sheet.
+        if !self.may_inline
+            || sheet != self.sheet
+            || self.is_own(sheet, col)
+            || self.inlined.len() >= 8
+        {
+            return None;
+        }
+        let (top, bottom) = self.rows;
+        let (first, last) = (top as i64 + drow, bottom as i64 + drow);
+        if first < 0 {
+            return None;
+        }
+        let groups = &self.wb.sheet_by_id(sheet)?.groups;
+        let group = groups.get(groups.at(first as u32, col)?)?;
+        // Every row this group reads there has to belong to that one group.
+        if last as u32 > group.r1 || last < first {
+            return None;
+        }
+        let prog = group.prog.clone();
+        if prog.chain
+            || prog.reads_cells
+            || prog.ops.len() > 48
+            || self.ops.len() + prog.ops.len() > 200
+        {
+            return None;
+        }
+        // Remember where things stood, to give up cleanly.
+        let mark = (
+            self.ops.len(),
+            self.sources.len(),
+            self.reads.len(),
+            self.fixed.len(),
+            self.chain,
+        );
+        let mut map: Vec<usize> = Vec::with_capacity(prog.ops.len());
+        let mut ok = true;
+        for op in &prog.ops {
+            let on = |c: &Compiler, r: &usize| c.on_self[map[*r]];
+            let (copied, on_self) = match op {
+                Op::Source(s) => {
+                    let src = prog.sources[*s];
+                    match self.read(src.sheet, src.col, src.drow as i64 + drow) {
+                        Some(moved) => {
+                            let own = self.is_own(src.sheet, src.col);
+                            (Op::Source(self.source(moved)), own)
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                Op::Fixed(i) => {
+                    self.fixed.push(prog.fixed[*i].clone());
+                    (Op::Fixed(self.fixed.len() - 1), false)
+                }
+                Op::Const(v) => (Op::Const(v.clone()), false),
+                Op::Unary(u, a) => (Op::Unary(*u, map[*a]), on(self, a)),
+                Op::Binary(b, x, y) => {
+                    (Op::Binary(*b, map[*x], map[*y]), on(self, x) || on(self, y))
+                }
+                Op::If { cond, then, other } => (
+                    Op::If {
+                        cond: map[*cond],
+                        then: map[*then],
+                        other: other.map(|o| map[o]),
+                    },
+                    on(self, cond) || on(self, then) || other.is_some_and(|o| on(self, &o)),
+                ),
+                Op::IfError {
+                    value,
+                    other,
+                    na_only,
+                } => (
+                    Op::IfError {
+                        value: map[*value],
+                        other: map[*other],
+                        na_only: *na_only,
+                    },
+                    on(self, value) || on(self, other),
+                ),
+                Op::Concat(parts) => (
+                    Op::Concat(parts.iter().map(|p| map[*p]).collect()),
+                    parts.iter().any(|p| on(self, p)),
+                ),
+                Op::Settle(a) => (Op::Settle(map[*a]), on(self, a)),
+                Op::Call { spec, args } => {
+                    let mut moved = Vec::with_capacity(args.len());
+                    let mut any = false;
+                    for a in args {
+                        match a {
+                            Arg::Reg(r) => {
+                                any |= on(self, r);
+                                moved.push(Arg::Reg(map[*r]));
+                            }
+                            Arg::Missing => moved.push(Arg::Missing),
+                            _ => ok = false,
+                        }
+                    }
+                    (Op::Call { spec, args: moved }, any)
+                }
+            };
+            if !ok {
+                break;
+            }
+            map.push(self.push(copied, on_self));
+        }
+        if !ok {
+            self.ops.truncate(mark.0);
+            self.on_self.truncate(mark.0);
+            self.sources.truncate(mark.1);
+            self.reads.truncate(mark.2);
+            self.fixed.truncate(mark.3);
+            self.chain = mark.4;
+            return None;
+        }
+        self.inlined.push((sheet, col));
+        let result = map[prog.result];
+        let on_self = self.on_self[result];
+        Some(self.push(Op::Settle(result), on_self))
     }
 
     /// True when the value of `e` is the same in every row of the group.
@@ -414,6 +603,9 @@ impl Compiler<'_> {
             }
             Expr::Cell { sheet, at } => {
                 let sid = self.sheet_of(sheet)?;
+                if let Some(reg) = self.inline(sid, at.col, at.row as i64 - self.row as i64) {
+                    return Some(reg);
+                }
                 let s = self.read(sid, at.col, at.row as i64 - self.row as i64)?;
                 let own = self.is_own(sid, at.col);
                 let i = self.source(s);
@@ -662,6 +854,29 @@ impl Nums<'_> {
             Nums::Same(x) => *x,
         }
     }
+
+    /// The numbers of `n` rows, in a vector of their own.
+    fn to_vec(&self, n: usize) -> Vec<f64> {
+        match self {
+            Nums::Slice(s) => s[..n].to_vec(),
+            Nums::Same(x) => vec![*x; n],
+        }
+    }
+}
+
+/// `f` of two columns of numbers for each of `n` rows. Which of the two is
+/// a column and which the same number in every row is settled once, not
+/// for every row, which leaves loops the compiler can turn into wide ones.
+#[inline]
+fn zip_nums<T>(x: &Nums, y: &Nums, n: usize, f: impl Fn(f64, f64) -> T) -> Vec<T> {
+    match (x, y) {
+        (Nums::Slice(a), Nums::Slice(b)) => {
+            a[..n].iter().zip(&b[..n]).map(|(p, q)| f(*p, *q)).collect()
+        }
+        (Nums::Slice(a), Nums::Same(q)) => a[..n].iter().map(|p| f(*p, *q)).collect(),
+        (Nums::Same(p), Nums::Slice(b)) => b[..n].iter().map(|q| f(*p, *q)).collect(),
+        (Nums::Same(p), Nums::Same(q)) => (0..n).map(|_| f(*p, *q)).collect(),
+    }
 }
 
 impl Reg<'_> {
@@ -756,41 +971,33 @@ fn is_comparison(op: BinOp) -> bool {
 /// not come out as a number (a division by zero, say).
 fn binary_nums<'r>(op: BinOp, x: &Nums, y: &Nums, n: usize) -> Option<Reg<'r>> {
     if is_comparison(op) {
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let (p, q) = (x.at(i), y.at(i));
-            let eq = nearly_equal(p, q);
-            out.push(match op {
-                BinOp::Eq => eq,
-                BinOp::Ne => !eq,
-                BinOp::Lt => !eq && p < q,
-                BinOp::Le => eq || p < q,
-                BinOp::Gt => !eq && p > q,
-                _ => eq || p > q,
-            });
-        }
-        return Some(Reg::Flag(out));
+        return Some(Reg::Flag(match op {
+            BinOp::Eq => zip_nums(x, y, n, nearly_equal),
+            BinOp::Ne => zip_nums(x, y, n, |p, q| !nearly_equal(p, q)),
+            BinOp::Lt => zip_nums(x, y, n, |p, q| !nearly_equal(p, q) && p < q),
+            BinOp::Le => zip_nums(x, y, n, |p, q| nearly_equal(p, q) || p < q),
+            BinOp::Gt => zip_nums(x, y, n, |p, q| !nearly_equal(p, q) && p > q),
+            _ => zip_nums(x, y, n, |p, q| nearly_equal(p, q) || p > q),
+        }));
     }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let (p, q) = (x.at(i), y.at(i));
-        let r = match op {
-            BinOp::Add => snap(p + q, p, q),
-            BinOp::Sub => snap(p - q, p, q),
-            BinOp::Mul => p * q,
-            BinOp::Div => {
-                if q == 0.0 {
-                    return None;
-                }
-                p / q
+    let out = match op {
+        BinOp::Add => zip_nums(x, y, n, |p, q| snap(p + q, p, q)),
+        BinOp::Sub => zip_nums(x, y, n, |p, q| snap(p - q, p, q)),
+        BinOp::Mul => zip_nums(x, y, n, |p, q| p * q),
+        // A division by zero does not come out as a number, which the
+        // check below finds.
+        BinOp::Div => zip_nums(x, y, n, |p, q| p / q),
+        BinOp::Pow => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push(power(x.at(i), y.at(i)).ok()?);
             }
-            BinOp::Pow => power(p, q).ok()?,
-            _ => return None,
-        };
-        if !r.is_finite() {
-            return None;
+            out
         }
-        out.push(r);
+        _ => return None,
+    };
+    if !out.iter().all(|r| r.is_finite()) {
+        return None;
     }
     Some(Reg::Num(out))
 }
@@ -878,11 +1085,28 @@ fn scalar_if(cond: &Value, then: impl FnOnce() -> Value, other: impl FnOnce() ->
 fn if_<'r>(cond: &Reg<'r>, then: &Reg<'r>, other: Option<&Reg<'r>>, n: usize) -> Reg<'r> {
     if let Reg::Flag(c) = cond {
         if let (Some(t), Some(e)) = (then.nums(n), other.and_then(|o| o.nums(n))) {
-            return Reg::Num(
-                (0..n)
-                    .map(|i| if c[i] { t.at(i) } else { e.at(i) })
+            let c = &c[..n];
+            let pick = |(c, (a, b)): (&bool, (f64, f64))| if *c { a } else { b };
+            return Reg::Num(match (&t, &e) {
+                (Nums::Slice(a), Nums::Slice(b)) => c
+                    .iter()
+                    .zip(a[..n].iter().zip(&b[..n]).map(|(a, b)| (*a, *b)))
+                    .map(pick)
                     .collect(),
-            );
+                (Nums::Slice(a), Nums::Same(b)) => c
+                    .iter()
+                    .zip(a[..n].iter().map(|a| (*a, *b)))
+                    .map(pick)
+                    .collect(),
+                (Nums::Same(a), Nums::Slice(b)) => c
+                    .iter()
+                    .zip(b[..n].iter().map(|b| (*a, *b)))
+                    .map(pick)
+                    .collect(),
+                (Nums::Same(a), Nums::Same(b)) => {
+                    c.iter().map(|c| if *c { *a } else { *b }).collect()
+                }
+            });
         }
     }
     let otherwise = |i: usize| match other {
@@ -915,7 +1139,7 @@ fn is_hit(v: &Value, na_only: bool) -> bool {
 
 fn if_error<'r>(value: &Reg<'r>, other: &Reg<'r>, na_only: bool, n: usize) -> Reg<'r> {
     if let Some(x) = value.nums(n) {
-        return Reg::Num((0..n).map(|i| x.at(i)).collect());
+        return Reg::Num(x.to_vec(n));
     }
     Reg::Any(
         (0..n)
@@ -1066,9 +1290,10 @@ fn call<'r>(
         if let [Arg::Reg(a), Arg::Reg(d)] = args {
             if let (Some(x), Reg::One(Value::Number(d))) = (regs[*a].nums(n), &regs[*d]) {
                 let digits = d.trunc().clamp(-300.0, 300.0) as i32;
-                return Ok(Reg::Num(
-                    (0..n).map(|i| round_half_away(x.at(i), digits)).collect(),
-                ));
+                return Ok(Reg::Num(match &x {
+                    Nums::Slice(s) => s[..n].iter().map(|v| round_half_away(*v, digits)).collect(),
+                    Nums::Same(v) => vec![round_half_away(*v, digits); n],
+                }));
             }
         }
     }
@@ -1113,6 +1338,10 @@ fn eval_op<'r>(
             na_only,
         } => if_error(&regs[*value], &regs[*other], *na_only, n),
         Op::Concat(parts) => concat(parts, regs, n),
+        Op::Settle(a) => match regs[*a].nums(n) {
+            Some(x) => Reg::Num(x.to_vec(n)),
+            None => Reg::Any((0..n).map(|i| settle(regs[*a].value(i))).collect()),
+        },
         Op::Call { spec, args } => call(run, spec, args, regs, first, n)?,
     })
 }
@@ -1161,15 +1390,35 @@ pub(crate) fn write_block(
 ) -> bool {
     match block {
         Block::Num(v) => {
-            for (cell, x) in cells.iter_mut().zip(&v) {
-                // A cell that already shows the number is left alone.
-                if !matches!(cell, Value::Number(old) if old.to_bits() == x.to_bits()) {
-                    *cell = Value::Number(*x);
+            match mirror {
+                // The mirror says what the cells hold and is a third of
+                // their size: where it has these numbers already, the
+                // cells are not even looked at.
+                Some((nums, kinds)) => {
+                    let same = kinds.iter().all(|k| *k == column::NUM)
+                        && nums
+                            .iter()
+                            .zip(&v)
+                            .all(|(old, new)| old.to_bits() == new.to_bits());
+                    if !same {
+                        let rows = cells.iter_mut().zip(&v).zip(nums.iter_mut().zip(kinds));
+                        for ((cell, x), (old, kind)) in rows {
+                            if *kind != column::NUM || old.to_bits() != x.to_bits() {
+                                *cell = Value::Number(*x);
+                                *old = *x;
+                                *kind = column::NUM;
+                            }
+                        }
+                    }
                 }
-            }
-            if let Some((nums, kinds)) = mirror {
-                nums.copy_from_slice(&v);
-                kinds.fill(column::NUM);
+                None => {
+                    for (cell, x) in cells.iter_mut().zip(&v) {
+                        // A cell that already shows the number is left alone.
+                        if !matches!(cell, Value::Number(old) if old.to_bits() == x.to_bits()) {
+                            *cell = Value::Number(*x);
+                        }
+                    }
+                }
             }
             true
         }
@@ -1199,24 +1448,113 @@ pub(crate) fn write_block(
     }
 }
 
+/// True if a sum is what it looks like: not so close to zero that it
+/// counts as zero, and not too large to be a number.
+#[inline]
+fn plain_sum(sum: f64, before: f64, added: f64) -> bool {
+    sum.is_finite() & (snap(sum, before, added).to_bits() == sum.to_bits())
+}
+
+/// The sums of one block of a running total, worked out ahead of time from
+/// a guess at the total above the block.
+pub(crate) struct Ahead {
+    pub start: f64,
+    pub sums: Vec<f64>,
+}
+
+/// Adds up a block of a running total starting from `start`, which is a
+/// guess: what the row above the block held before this recalculation. A
+/// running total has to be worked out from the top down, one row waiting
+/// for the other, but if the row above a block comes out as it was, these
+/// are the block's sums, added in the same order, and nobody has had to
+/// wait for them; if it does not, they are thrown away. So when a column
+/// is recalculated and mostly comes out as before, other cores can do the
+/// adding. `None` if the block is not a plain running total, or a sum
+/// needs the care that the row-by-row way takes.
+pub(crate) fn sum_ahead(run: &Run, first: usize, n: usize, start: f64) -> Option<Ahead> {
+    let prog = run.prog;
+    let (BinOp::Add, x, _) = prog.running? else {
+        return None;
+    };
+    let mut regs: Vec<Reg> = Vec::with_capacity(prog.ops.len());
+    for (k, op) in prog.ops.iter().enumerate() {
+        let reg = if prog.on_self[k] {
+            Reg::Later
+        } else {
+            eval_op(run, op, &regs, first, n).ok()?
+        };
+        regs.push(reg);
+    }
+    let Some(Nums::Slice(vs)) = regs[x].nums(n) else {
+        return None;
+    };
+    let vs = &vs[..n];
+    let mut sums = Vec::with_capacity(n);
+    let mut sum = start;
+    for v in vs {
+        sum += v;
+        sums.push(sum);
+    }
+    let mut plain = plain_sum(sums[0], start, vs[0]);
+    for (pair, v) in sums.windows(2).zip(&vs[1..]) {
+        plain &= plain_sum(pair[1], pair[0], *v);
+    }
+    plain.then_some(Ahead { start, sums })
+}
+
 /// Works out rows `lo..=hi` of a group that reads its own earlier rows,
 /// from the top down, writing each result into the column (`values`) and
 /// its mirror (`own`) as it goes, since the next row may read it. The
 /// parts of the formula that do not depend on the column itself are still
-/// worked out a block at a time. The caller brings the mirror's counts up
-/// to date afterwards with `Column::recount`.
+/// worked out a block at a time. Returns whether every row came out as a
+/// number by the short way; the caller brings the mirror's counts up to
+/// date afterwards with `Column::recount` or `recount_numbers`.
+///
+/// The rows of a plain running total are left in the mirror only: `late`
+/// lists the spans `(first row, rows)` whose cells the caller still has to
+/// write from the mirror, which unlike the sums can be done by all cores.
+/// `ahead` hands over what another core may have added up for the block
+/// that starts at a row (see `sum_ahead`).
 pub(crate) fn compute_chain(
     run: &Run,
     lo: usize,
     hi: usize,
     own: &mut Column,
     values: &mut [Value],
-) -> Result<(), Bail> {
+    late: &mut Vec<(usize, usize)>,
+    ahead: &dyn Fn(usize) -> Option<Ahead>,
+) -> Result<bool, Bail> {
     let prog = run.prog;
+    let mut numbers = true;
     let mut ctx = EvalCtx::new(run.wb, run.sheet, lo as u32, run.col);
     let mut ops: Vec<Operand> = Vec::new();
     let mut scratch: Vec<Value> = vec![Value::Empty; prog.ops.len()];
     for (first, n) in blocks(lo, hi) {
+        if let Some(guess) = ahead(first) {
+            // Sums from another core: they stand if the total above this
+            // block came out as that core took it to be.
+            let above = match first.checked_sub(1).map(|r| own.kind(r)) {
+                Some(column::NUM) => Some(own.nums[first - 1]),
+                Some(column::EMPTY) | None => Some(0.0),
+                _ => None,
+            };
+            if guess.sums.len() == n && above.is_some_and(|a| a.to_bits() == guess.start.to_bits())
+            {
+                let out = &mut own.nums[first..first + n];
+                let kinds = &mut own.kinds[first..first + n];
+                let same = kinds.iter().all(|k| *k == column::NUM)
+                    && out
+                        .iter()
+                        .zip(&guess.sums)
+                        .all(|(old, new)| old.to_bits() == new.to_bits());
+                if !same {
+                    out.copy_from_slice(&guess.sums);
+                    kinds.fill(column::NUM);
+                    late.push((first, n));
+                }
+                continue;
+            }
+        }
         let mut regs: Vec<Reg> = Vec::with_capacity(prog.ops.len());
         for (k, op) in prog.ops.iter().enumerate() {
             let reg = if prog.on_self[k] {
@@ -1237,21 +1575,53 @@ pub(crate) fn compute_chain(
                 };
                 if let Some(mut acc) = start {
                     if let (BinOp::Add, Nums::Slice(vs)) = (op, &xs) {
-                        // The common case, kept tight: a column added up.
+                        // The common case, a column added up. Only the
+                        // sums here: each has to wait for the one before
+                        // it, so nothing else is done on the way. The
+                        // cells do not wait for each other and are left
+                        // to the caller, if anything changed at all.
+                        //
+                        // A sum that is zero to fifteen digits counts as
+                        // zero, and one too large is an error. Both are
+                        // rare, and looking for them between one sum and
+                        // the next would make every row wait: the block is
+                        // added up as if neither happened, and done again
+                        // a row at a time if one did.
                         let out = &mut own.nums[first..first + n];
-                        let cells = &mut values[first..first + n];
-                        for ((v, slot), cell) in vs.iter().zip(out.iter_mut()).zip(cells.iter_mut())
-                        {
-                            let r = snap(acc + v, acc, *v);
-                            if !r.is_finite() {
-                                break;
+                        let vs = &vs[..n];
+                        let (mut sum, mut differs) = (acc, 0u64);
+                        for (v, slot) in vs.iter().zip(out.iter_mut()) {
+                            sum += v;
+                            differs |= slot.to_bits() ^ sum.to_bits();
+                            *slot = sum;
+                        }
+                        // The looking, which the compiler can do several
+                        // rows at a time.
+                        let mut plain = plain_sum(out[0], acc, vs[0]);
+                        for (pair, v) in out.windows(2).zip(&vs[1..]) {
+                            plain &= plain_sum(pair[1], pair[0], *v);
+                        }
+                        let changed = if plain {
+                            acc = sum;
+                            i = n;
+                            differs != 0
+                        } else {
+                            for (v, slot) in vs.iter().zip(out.iter_mut()) {
+                                let r = snap(acc + v, acc, *v);
+                                if !r.is_finite() {
+                                    break;
+                                }
+                                acc = r;
+                                *slot = r;
+                                i += 1;
                             }
-                            acc = r;
-                            *slot = r;
-                            if !matches!(cell, Value::Number(old) if old.to_bits() == r.to_bits()) {
-                                *cell = Value::Number(r);
-                            }
-                            i += 1;
+                            true
+                        };
+                        let were_numbers = own.kinds[first..first + i]
+                            .iter()
+                            .all(|k| *k == column::NUM);
+                        if i > 0 && (changed || !were_numbers) {
+                            late.push((first, i));
                         }
                     }
                     while i < n {
@@ -1279,6 +1649,7 @@ pub(crate) fn compute_chain(
             }
         }
         // Whatever is left of the block, one row at a time.
+        numbers &= i == n;
         while i < n {
             let row = first + i;
             ctx.row = row as u32;
@@ -1335,6 +1706,7 @@ pub(crate) fn compute_chain(
                         operands(args, row as u32, &get, &mut ops);
                         call_one(&mut ctx, spec, &ops)?
                     }
+                    Op::Settle(a) => settle(get(*a)),
                     Op::Fixed(_) | Op::Const(_) => Value::Empty,
                 };
                 scratch[k] = v;
@@ -1345,7 +1717,7 @@ pub(crate) fn compute_chain(
             i += 1;
         }
     }
-    Ok(())
+    Ok(numbers)
 }
 
 // ---- the groups of a sheet ----------------------------------------------------

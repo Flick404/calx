@@ -530,3 +530,142 @@ fn a_group_waits_for_the_cells_it_reads_and_is_waited_for() {
     assert_eq!(bulk.grouped_formulas(), 60);
     assert_eq!(singly.grouped_formulas(), 0);
 }
+
+/// A sheet large enough for everything the bulk engine does with long
+/// columns: several columns worked out in one go, a column that waits for
+/// another, running totals beside them (one whose sums keep coming back to
+/// zero, one that overflows), and whole-column formulas evaluated
+/// alongside. Compared with single cells after each of a series of edits.
+#[test]
+fn a_large_sheet_of_columns_that_feed_each_other_agrees() {
+    const ROWS: u32 = 22_000;
+    let build = |group_min: u32| {
+        let mut wb = Workbook::new();
+        wb.set_recording(false);
+        wb.set_group_min(group_min);
+        for r in 0..ROWS {
+            let n = r + 1;
+            // A: numbers, with something else now and then.
+            let a = match r % 3001 {
+                17 => Value::text("seven"),
+                900 => Value::Empty,
+                _ => Value::Number((r % 97) as f64 + 1.0),
+            };
+            wb.set_value(0, r, 0, a);
+            // B: sums that return to zero for the first third, then grow.
+            let b = if r < 7000 {
+                [0.1, 0.2, -0.3][(r % 3) as usize]
+            } else {
+                (r % 13) as f64 * 1.5
+            };
+            wb.set_value(0, r, 1, Value::Number(b));
+            wb.set_value(
+                0,
+                r,
+                2,
+                Value::text(["north", "south", "east", "west"][(r % 4) as usize]),
+            );
+            // D: small, except for a stretch too large to add up.
+            let d = if (15_000..15_040).contains(&r) {
+                1e308
+            } else {
+                (r % 5) as f64
+            };
+            wb.set_value(0, r, 3, Value::Number(d));
+            wb.set_input(0, r, 5, &format!("=A{n}*B{n}")).unwrap();
+            wb.set_input(0, r, 6, &format!("=IF(F{n}>100,F{n}*0.9,F{n})"))
+                .unwrap();
+            wb.set_input(0, r, 7, &format!("=ROUND(G{n}/3,2)&\" \"&C{n}"))
+                .unwrap();
+            if r == 0 {
+                wb.set_input(0, r, 8, "=B1").unwrap();
+                wb.set_input(0, r, 9, "=D1").unwrap();
+            } else {
+                wb.set_input(0, r, 8, &format!("=I{r}+B{n}")).unwrap();
+                wb.set_input(0, r, 9, &format!("=J{r}+D{n}")).unwrap();
+            }
+            wb.set_input(0, r, 10, &format!("=G{n}+I{n}")).unwrap();
+        }
+        for (r, text) in [
+            format!("=SUM(G1:G{ROWS})"),
+            format!("=SUMIF(C1:C{ROWS},\"north\",G1:G{ROWS})"),
+            format!("=AVERAGE(F1:F{ROWS})"),
+            format!("=SUM(I1:I{ROWS})"),
+            format!("=COUNTIF(H1:H{ROWS},\"*north\")"),
+            "=M1+M4".to_string(),
+            format!("=SUM(K1:K{ROWS})"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            wb.set_input(0, r as u32, 12, text).unwrap();
+        }
+        wb.recalc();
+        wb
+    };
+    let mut books = [build(0), build(2)];
+    assert_same(&books[0], &books[1], "to begin with");
+    assert!(books[1].grouped_formulas() > 100_000);
+    // The running total in I comes back to exactly zero, as it does in a cell.
+    assert_eq!(books[1].value(0, 2, 8), &Value::Number(0.0));
+    let mut rng = Rng(0xFACADE);
+    for step in 0..14 {
+        let r = rng.below(ROWS as u64) as u32;
+        let what = match step % 7 {
+            0 => {
+                for wb in books.iter_mut() {
+                    wb.set_value(0, r, 0, Value::Number(1234.5));
+                }
+                format!("A{} changed", r + 1)
+            }
+            1 => {
+                for wb in books.iter_mut() {
+                    wb.set_value(0, r, 1, Value::Number(-7.25));
+                    if step > 7 {
+                        // Everything again, with the totals above the change
+                        // as they were and those below it not.
+                        wb.recalc_all();
+                    }
+                }
+                format!("B{} changed", r + 1)
+            }
+            2 => {
+                for wb in books.iter_mut() {
+                    wb.set_value(0, r, 3, Value::Number(0.5));
+                    wb.set_value(0, 15_010, 3, Value::Number(2.0));
+                }
+                format!("D{} changed", r + 1)
+            }
+            3 => {
+                // A constant over a formula that other columns contain.
+                for wb in books.iter_mut() {
+                    wb.set_value(0, r, 6, Value::Number(3.25));
+                }
+                format!("a constant over G{}", r + 1)
+            }
+            4 => {
+                for wb in books.iter_mut() {
+                    wb.set_input(0, r, 5, &format!("=B{}+100", r + 1)).unwrap();
+                }
+                format!("another formula in F{}", r + 1)
+            }
+            5 => {
+                for wb in books.iter_mut() {
+                    wb.set_value(0, r, 2, Value::text("north"));
+                    wb.set_value(0, r, 1, Value::text("not a number"));
+                }
+                format!("text in B{} and C{}", r + 1, r + 1)
+            }
+            _ => {
+                for wb in books.iter_mut() {
+                    wb.recalc_all();
+                }
+                "everything recalculated".to_string()
+            }
+        };
+        for wb in books.iter_mut() {
+            wb.recalc();
+        }
+        assert_same(&books[0], &books[1], &format!("step {step}: {what}"));
+    }
+}

@@ -201,9 +201,23 @@ mod imp {
                 .filter(|n| *n >= 1);
             let threads = asked
                 .unwrap_or_else(|| {
-                    std::thread::available_parallelism()
+                    let logical = std::thread::available_parallelism()
                         .map(|n| n.get())
-                        .unwrap_or(1)
+                        .unwrap_or(1);
+                    // On x86 the logical processors mostly come two to a
+                    // core, and the second thread on a core adds little
+                    // here while it slows the first, the calling thread
+                    // included. With every one of them busy, any thread
+                    // the system takes off its processor also holds up
+                    // the rest. Three quarters of them was both quicker
+                    // and steadier than all (timed on a laptop with 8
+                    // cores of two threads and 16 of one). Elsewhere a
+                    // logical processor is a core.
+                    if cfg!(any(target_arch = "x86", target_arch = "x86_64")) && logical >= 8 {
+                        logical * 3 / 4
+                    } else {
+                        logical
+                    }
                 })
                 .min(64);
             let shared = Arc::new(Shared {

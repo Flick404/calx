@@ -115,6 +115,10 @@ Long columns are not evaluated a cell at a time, though. A column of formulas th
 - Blocks do not depend on one another, so they are worked out on all cores. A column that reads its own earlier rows, such as a running total, runs from the top down instead.
 - Each column a group reads is kept as a packed mirror of the cells: numbers in one array, each distinct piece of text once. `SUM`, the `SUMIFS` family and exact-match lookups read these mirrors as well, which is why a lookup does not walk the table and a `SUMIFS` visits only the rows that hold the text it asks for.
 - An edit marks a span of a group's rows as out of date, not each cell, so changing a cell that a hundred thousand formulas depend on costs about the same as the recalculation itself.
+- Cells are stored column by column, so a group writes its results straight into its column, each core its own stretch. A column of numbers is compared with its mirror first, and cells that already hold the result are not touched.
+- A column that reads another filled-down column carries that column's formula inside its own program. Neither then waits for the other, and several columns are handed to the cores in one go: first what something else is waiting for, then the rest.
+- A running total has to be added from the top down, so one core adds while the others work on the other columns, and its cells are written by all of them afterwards. When a whole column is recalculated, the other cores also add its blocks ahead of that one, each starting from the total that stood above its block before; a block's sums stand only if the total above it comes out as that again. Either way the additions are the same ones in the same order.
+- Formulas that each read a whole column, such as a `SUM` over a hundred thousand rows, are evaluated side by side, beside the groups.
 
 Whatever a program cannot express (ranges that grow with the row, array results, volatile functions) is left to the one-at-a-time evaluator. The details are in [`workbook.rs`](crates/calx-core/src/workbook.rs) and [`bulk.rs`](crates/calx-core/src/bulk.rs).
 

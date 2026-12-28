@@ -57,7 +57,7 @@ fn flat_texts(c: &EvalCtx, a: &[Operand], skip_empty: bool) -> Result<Vec<Arc<st
 
 fn concat(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let out = flat_texts(c, a, false)?.concat();
-    if out.len() > MAX_TEXT {
+    if out.chars().count() > MAX_TEXT {
         return Err(ErrorKind::Value);
     }
     text(out)
@@ -69,7 +69,7 @@ fn textjoin(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let parts = flat_texts(c, &a[2..], skip_empty)?;
     let parts: Vec<&str> = parts.iter().map(|s| &**s).collect();
     let out = parts.join(&delimiter);
-    if out.len() > MAX_TEXT {
+    if out.chars().count() > MAX_TEXT {
         return Err(ErrorKind::Value);
     }
     text(out)
@@ -252,7 +252,7 @@ fn search(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 fn rept(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     let s = c.text(&a[0])?;
     let n = count_arg(c, a, 1, 0.0)?;
-    if s.len().saturating_mul(n) > MAX_TEXT {
+    if s.chars().count().saturating_mul(n) > MAX_TEXT {
         return Err(ErrorKind::Value);
     }
     text(s.repeat(n))

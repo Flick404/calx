@@ -36,6 +36,30 @@ fn err(k: ErrorKind) -> Value {
 }
 
 #[test]
+fn text_limits_count_characters_not_utf8_bytes() {
+    let wb = build(&[
+        ("A1", r#"=LEN(REPT("é",32767))"#),
+        ("A2", r#"=LEN(CONCAT(REPT("é",16384),REPT("a",16383)))"#),
+        (
+            "A3",
+            r#"=LEN(TEXTJOIN("é",FALSE,REPT("é",16000),REPT("a",16766)))"#,
+        ),
+        ("B1", r#"=REPT("é",32768)"#),
+        ("B2", r#"=CONCAT(REPT("é",16384),REPT("a",16384))"#),
+        (
+            "B3",
+            r#"=TEXTJOIN("é",FALSE,REPT("é",16000),REPT("a",16767))"#,
+        ),
+    ]);
+    for cell in ["A1", "A2", "A3"] {
+        assert_eq!(num(&wb, cell), 32767.0);
+    }
+    for cell in ["B1", "B2", "B3"] {
+        assert_eq!(get(&wb, cell), err(ErrorKind::Value));
+    }
+}
+
+#[test]
 fn recalculates_what_an_edit_affects() {
     let mut wb = build(&[
         ("A1", "10"),

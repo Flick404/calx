@@ -141,8 +141,7 @@ fn matched_numbers(
 }
 
 fn averageif(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    let set = CriteriaSet::new(c, &a[0..2])?;
-    let target = Numbers::new(c, c.opt(a, 2).unwrap_or(&a[0]));
+    let (set, target) = CriteriaSet::single(c, a)?;
     num(mean(&matched_numbers(c, set, target)?)?)
 }
 

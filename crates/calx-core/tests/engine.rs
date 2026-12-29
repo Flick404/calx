@@ -260,6 +260,48 @@ fn conditional_aggregates_require_the_target_to_match_the_criteria_shape() {
 }
 
 #[test]
+fn single_condition_targets_start_at_the_top_left_and_follow_edits() {
+    let mut wb = build(&[
+        ("A1", "done"),
+        ("A2", "done"),
+        ("A3", "done"),
+        ("B1", "20"),
+        ("B2", "30"),
+        ("B3", "150"),
+        ("C1", r#"=SUMIF(A1:A3,"done",B1)"#),
+        ("C2", r#"=AVERAGEIF(A1:A3,"done",B1:B2)"#),
+        ("C3", "=C1-C2"),
+        ("C4", r#"=SUMIF(A1:A3,"done",INDEX(B1:B2,1))"#),
+    ]);
+    assert_eq!(num(&wb, "C1"), 200.0);
+    assert_eq!(num(&wb, "C2"), 200.0 / 3.0);
+    set(&mut wb, &[("B3", "100")]);
+    assert_eq!(num(&wb, "C1"), 150.0);
+    assert_eq!(num(&wb, "C2"), 50.0);
+    assert_eq!(num(&wb, "C3"), 100.0);
+    assert_eq!(num(&wb, "C4"), 150.0);
+}
+
+#[test]
+fn single_condition_targets_extend_across_columns_in_filled_down_formulas() {
+    let mut wb = Workbook::new();
+    wb.set_group_min(4);
+    set(
+        &mut wb,
+        &[("A1", "1"), ("B1", "1"), ("A2", "3"), ("B2", "5")],
+    );
+    for row in 1..=16 {
+        let key = format!("C{row}");
+        let result = format!("D{row}");
+        let formula = format!("=SUMIF($A$1:$B$1,{key},$A$2)");
+        set(&mut wb, &[(&key, "1"), (&result, &formula)]);
+    }
+    assert_eq!(num(&wb, "D16"), 8.0);
+    set(&mut wb, &[("B2", "9")]);
+    assert_eq!(num(&wb, "D16"), 12.0);
+}
+
+#[test]
 fn array_arithmetic_spills() {
     let mut wb = build(&[
         ("A1", "1"),

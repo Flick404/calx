@@ -331,6 +331,22 @@ pub(crate) struct CriteriaSet {
 }
 
 impl CriteriaSet {
+    /// SUMIF and AVERAGEIF use the target's top left cell as an anchor.
+    pub fn single<'a>(
+        c: &EvalCtx<'a>,
+        args: &[Operand],
+    ) -> Result<(CriteriaSet, Numbers<'a>), ErrorKind> {
+        let set = Self::new(c, &args[..2])?;
+        let target = c.opt(args, 2).unwrap_or(&args[0]);
+        let numbers = match (&args[0], target) {
+            (Operand::Ref(range), Operand::Ref(start)) => {
+                Numbers::new(c, &Operand::Ref(start.sized_like(*range)))
+            }
+            _ => Numbers::new(c, target),
+        };
+        Ok((set, numbers))
+    }
+
     /// SUMIFS, AVERAGEIFS, MINIFS and MAXIFS also require the target to
     /// match the full shape of the criteria ranges, including blank cells.
     pub fn with_target<'a>(

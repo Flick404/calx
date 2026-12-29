@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use super::criteria::{CriteriaSet, Numbers};
+use super::criteria::CriteriaSet;
 use super::stat::{mean, variance};
 use super::{
     arg, func, num, text, Agg, EvalCtx, FnResult, FuncSpec, Operand, ALL, ARRAY_NATIVE, NONE, VAR,
@@ -510,8 +510,7 @@ fn sumxmy2(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 }
 
 fn sumif(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    let set = CriteriaSet::new(c, &a[0..2])?;
-    let target = Numbers::new(c, c.opt(a, 2).unwrap_or(&a[0]));
+    let (set, target) = CriteriaSet::single(c, a)?;
     let mut total = 0.0;
     let mut err = None;
     set.for_each_match(c, &mut |r, col| match target.number(c, r, col) {

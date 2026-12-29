@@ -400,6 +400,15 @@ impl Expr {
         let mut volatile = false;
         self.walk(&mut |e| match e {
             Expr::Func(spec, _) if spec.is_volatile() => volatile = true,
+            // An anchor supplied by INDEX or a local name can extend beyond
+            // the references available when the dependency index is built.
+            Expr::Func(spec, args)
+                if matches!(spec.name, "SUMIF" | "AVERAGEIF") && args.len() == 3 =>
+            {
+                volatile |= [&args[0], &args[2]].iter().any(|arg| {
+                    !matches!(arg, Expr::Cell { .. } | Expr::Range { .. } | Expr::Missing)
+                });
+            }
             Expr::Spill(_) => volatile = true,
             _ => {}
         });

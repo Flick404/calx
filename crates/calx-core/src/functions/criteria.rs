@@ -336,7 +336,7 @@ impl CriteriaSet {
         c: &EvalCtx<'a>,
         args: &[Operand],
     ) -> Result<(CriteriaSet, Numbers<'a>), ErrorKind> {
-        let set = Self::new(c, &args[..2])?;
+        let mut set = Self::new(c, &args[..2])?;
         let target = c.opt(args, 2).unwrap_or(&args[0]);
         let numbers = match (&args[0], target) {
             (Operand::Ref(range), Operand::Ref(start)) => {
@@ -344,6 +344,7 @@ impl CriteriaSet {
             }
             _ => Numbers::new(c, target),
         };
+        set.include_target(c, &numbers.grid);
         Ok((set, numbers))
     }
 
@@ -353,13 +354,24 @@ impl CriteriaSet {
         c: &EvalCtx<'a>,
         args: &[Operand],
     ) -> Result<(CriteriaSet, Numbers<'a>), ErrorKind> {
-        let set = Self::new(c, &args[1..])?;
+        let mut set = Self::new(c, &args[1..])?;
         let target = Numbers::new(c, &args[0]);
         let first = &set.grids[0];
         if target.grid.rows() != first.rows() || target.grid.cols() != first.cols() {
             return Err(ErrorKind::Value);
         }
+        set.include_target(c, &target.grid);
         Ok((set, target))
+    }
+
+    // A blank condition can select a number past the last used row of
+    // the criteria sheet. Visit those positions without scanning empty tails.
+    fn include_target(&mut self, c: &EvalCtx, target: &Grid) {
+        if self.unvisited_blank_matches() != 0 {
+            let first = &self.grids[0];
+            self.rows = self.rows.max(target.data_rows(c).min(first.rows()));
+            self.cols = self.cols.max(target.data_cols(c).min(first.cols()));
+        }
     }
 
     /// `pairs` is `[range1, criteria1, range2, criteria2, …]`.

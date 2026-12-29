@@ -302,6 +302,30 @@ fn single_condition_targets_extend_across_columns_in_filled_down_formulas() {
 }
 
 #[test]
+fn blank_criteria_cover_values_past_the_other_sheets_last_used_row() {
+    let mut wb = Workbook::new();
+    wb.add_sheet("Conditions").unwrap();
+    set(
+        &mut wb,
+        &[
+            ("B1", "20"),
+            ("B2", "30"),
+            ("B3", "150"),
+            ("C1", r#"=SUMIF(Conditions!A1:A3,"",B1)"#),
+            ("C2", r#"=SUMIFS(B1:B3,Conditions!A1:A3,"")"#),
+            ("C3", r#"=COUNTIF(Conditions!A1:A3,"")"#),
+        ],
+    );
+    assert_eq!(num(&wb, "C3"), 3.0);
+    assert_eq!(num(&wb, "C1"), 200.0);
+    assert_eq!(num(&wb, "C2"), 200.0);
+    wb.set_input(1, 0, 0, "closed").unwrap();
+    wb.recalc();
+    assert_eq!(num(&wb, "C1"), 180.0);
+    assert_eq!(num(&wb, "C2"), 180.0);
+}
+
+#[test]
 fn array_arithmetic_spills() {
     let mut wb = build(&[
         ("A1", "1"),

@@ -1302,6 +1302,17 @@ impl Workbook {
         out.into_boxed_slice()
     }
 
+    /// A short SUMIF or AVERAGEIF target also reads cells outside its written bounds.
+    pub(crate) fn implicit_target(&self, name: &str, args: &[Expr], own: SheetId) -> Option<Area> {
+        if !matches!(name, "SUMIF" | "AVERAGEIF") || args.len() != 3 {
+            return None;
+        }
+        let range = self.expr_area(&args[0], own, 0)?;
+        let target = self.expr_area(&args[2], own, 0)?;
+        (range.rows() > target.rows() || range.cols() > target.cols())
+            .then(|| target.sized_like(range))
+    }
+
     fn collect_precedents(&self, expr: &Expr, own: SheetId, out: &mut Vec<Area>, depth: u32) {
         expr.walk(&mut |e| {
             let sheet_of = |s: &Option<SheetRef>| match s {
@@ -1310,6 +1321,11 @@ impl Workbook {
                 Some(SheetRef::Missing(_)) => None,
             };
             match e {
+                Expr::Func(spec, args) => {
+                    if let Some(area) = self.implicit_target(spec.name, args, own) {
+                        out.push(area);
+                    }
+                }
                 Expr::Cell { sheet, at } => {
                     if let Some(sid) = sheet_of(sheet) {
                         out.push(Area::cell(sid, at.row, at.col));

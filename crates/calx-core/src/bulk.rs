@@ -657,6 +657,14 @@ impl Compiler<'_> {
     }
 
     fn call(&mut self, spec: &'static FuncSpec, args: &[Expr]) -> Option<usize> {
+        // The bulk program only tracks the references written in its arguments.
+        if self
+            .wb
+            .implicit_target(spec.name, args, self.sheet)
+            .is_some()
+        {
+            return None;
+        }
         if matches!(spec.imp, Impl::Lazy(_)) {
             return match spec.name {
                 "IF" if args.len() >= 2 => {

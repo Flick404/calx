@@ -51,6 +51,15 @@ impl Area {
         self.rows() as u64 * self.cols() as u64
     }
 
+    /// Keep the top left corner and take the dimensions of another range.
+    pub(crate) fn sized_like(self, other: Area) -> Area {
+        Area {
+            r2: (self.r1 + other.rows() - 1).min(MAX_ROWS - 1),
+            c2: (self.c1 + other.cols() - 1).min(MAX_COLS - 1),
+            ..self
+        }
+    }
+
     pub fn is_single(&self) -> bool {
         self.r1 == self.r2 && self.c1 == self.c2
     }

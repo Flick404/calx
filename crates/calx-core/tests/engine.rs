@@ -230,6 +230,102 @@ fn conditional_aggregates() {
 }
 
 #[test]
+fn conditional_aggregates_require_the_target_to_match_the_criteria_shape() {
+    let mut wb = build(&[
+        ("A1", "done"),
+        ("A2", "done"),
+        ("A3", "done"),
+        ("B1", "20"),
+        ("B2", "30"),
+        ("B3", "150"),
+        ("C1", "done"),
+        ("D1", "done"),
+        ("E1", "done"),
+    ]);
+    for name in ["SUMIFS", "AVERAGEIFS", "MINIFS", "MAXIFS"] {
+        for ranges in ["B1:B3,A1:A2", "B1:B2,A1:A3", "B1:B3,C1:E1", "B1:B30,A1:A20"] {
+            let formula = format!(r#"={name}({ranges},"done")"#);
+            set(&mut wb, &[("H1", &formula)]);
+            assert_eq!(get(&wb, "H1"), err(ErrorKind::Value), "{formula}");
+        }
+    }
+    // Only the shape must match. The ranges can start on different rows.
+    set(&mut wb, &[("H1", r#"=SUMIFS(B2:B3,A1:A2,"done")"#)]);
+    assert_eq!(num(&wb, "H1"), 180.0);
+    // The single-condition functions allow a differently sized target.
+    set(&mut wb, &[("H1", r#"=SUMIF(A1:A2,"done",B1:B3)"#)]);
+    assert_eq!(num(&wb, "H1"), 50.0);
+    set(&mut wb, &[("H1", r#"=AVERAGEIF(A1:A2,"done",B1:B3)"#)]);
+    assert_eq!(num(&wb, "H1"), 25.0);
+}
+
+#[test]
+fn single_condition_targets_start_at_the_top_left_and_follow_edits() {
+    let mut wb = build(&[
+        ("A1", "done"),
+        ("A2", "done"),
+        ("A3", "done"),
+        ("B1", "20"),
+        ("B2", "30"),
+        ("B3", "150"),
+        ("C1", r#"=SUMIF(A1:A3,"done",B1)"#),
+        ("C2", r#"=AVERAGEIF(A1:A3,"done",B1:B2)"#),
+        ("C3", "=C1-C2"),
+        ("C4", r#"=SUMIF(A1:A3,"done",INDEX(B1:B2,1))"#),
+    ]);
+    assert_eq!(num(&wb, "C1"), 200.0);
+    assert_eq!(num(&wb, "C2"), 200.0 / 3.0);
+    set(&mut wb, &[("B3", "100")]);
+    assert_eq!(num(&wb, "C1"), 150.0);
+    assert_eq!(num(&wb, "C2"), 50.0);
+    assert_eq!(num(&wb, "C3"), 100.0);
+    assert_eq!(num(&wb, "C4"), 150.0);
+}
+
+#[test]
+fn single_condition_targets_extend_across_columns_in_filled_down_formulas() {
+    let mut wb = Workbook::new();
+    wb.set_group_min(4);
+    set(
+        &mut wb,
+        &[("A1", "1"), ("B1", "1"), ("A2", "3"), ("B2", "5")],
+    );
+    for row in 1..=16 {
+        let key = format!("C{row}");
+        let result = format!("D{row}");
+        let formula = format!("=SUMIF($A$1:$B$1,{key},$A$2)");
+        set(&mut wb, &[(&key, "1"), (&result, &formula)]);
+    }
+    assert_eq!(num(&wb, "D16"), 8.0);
+    set(&mut wb, &[("B2", "9")]);
+    assert_eq!(num(&wb, "D16"), 12.0);
+}
+
+#[test]
+fn blank_criteria_cover_values_past_the_other_sheets_last_used_row() {
+    let mut wb = Workbook::new();
+    wb.add_sheet("Conditions").unwrap();
+    set(
+        &mut wb,
+        &[
+            ("B1", "20"),
+            ("B2", "30"),
+            ("B3", "150"),
+            ("C1", r#"=SUMIF(Conditions!A1:A3,"",B1)"#),
+            ("C2", r#"=SUMIFS(B1:B3,Conditions!A1:A3,"")"#),
+            ("C3", r#"=COUNTIF(Conditions!A1:A3,"")"#),
+        ],
+    );
+    assert_eq!(num(&wb, "C3"), 3.0);
+    assert_eq!(num(&wb, "C1"), 200.0);
+    assert_eq!(num(&wb, "C2"), 200.0);
+    wb.set_input(1, 0, 0, "closed").unwrap();
+    wb.recalc();
+    assert_eq!(num(&wb, "C1"), 180.0);
+    assert_eq!(num(&wb, "C2"), 180.0);
+}
+
+#[test]
 fn array_arithmetic_spills() {
     let mut wb = build(&[
         ("A1", "1"),

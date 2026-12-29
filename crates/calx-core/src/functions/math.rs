@@ -526,8 +526,7 @@ fn sumif(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
 }
 
 fn sumifs(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    let set = CriteriaSet::new(c, &a[1..])?;
-    let target = Numbers::new(c, &a[0]);
+    let (set, target) = CriteriaSet::with_target(c, a)?;
     let mut total = 0.0;
     let mut err = None;
     set.for_each_match(c, &mut |r, col| match target.number(c, r, col) {

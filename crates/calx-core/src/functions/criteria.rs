@@ -331,6 +331,21 @@ pub(crate) struct CriteriaSet {
 }
 
 impl CriteriaSet {
+    /// SUMIFS, AVERAGEIFS, MINIFS and MAXIFS also require the target to
+    /// match the full shape of the criteria ranges, including blank cells.
+    pub fn with_target<'a>(
+        c: &EvalCtx<'a>,
+        args: &[Operand],
+    ) -> Result<(CriteriaSet, Numbers<'a>), ErrorKind> {
+        let set = Self::new(c, &args[1..])?;
+        let target = Numbers::new(c, &args[0]);
+        let first = &set.grids[0];
+        if target.grid.rows() != first.rows() || target.grid.cols() != first.cols() {
+            return Err(ErrorKind::Value);
+        }
+        Ok((set, target))
+    }
+
     /// `pairs` is `[range1, criteria1, range2, criteria2, …]`.
     pub fn new(c: &EvalCtx, pairs: &[Operand]) -> Result<CriteriaSet, ErrorKind> {
         if pairs.is_empty() || pairs.len() % 2 != 0 {

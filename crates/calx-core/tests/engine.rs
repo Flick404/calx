@@ -230,6 +230,36 @@ fn conditional_aggregates() {
 }
 
 #[test]
+fn conditional_aggregates_require_the_target_to_match_the_criteria_shape() {
+    let mut wb = build(&[
+        ("A1", "done"),
+        ("A2", "done"),
+        ("A3", "done"),
+        ("B1", "20"),
+        ("B2", "30"),
+        ("B3", "150"),
+        ("C1", "done"),
+        ("D1", "done"),
+        ("E1", "done"),
+    ]);
+    for name in ["SUMIFS", "AVERAGEIFS", "MINIFS", "MAXIFS"] {
+        for ranges in ["B1:B3,A1:A2", "B1:B2,A1:A3", "B1:B3,C1:E1", "B1:B30,A1:A20"] {
+            let formula = format!(r#"={name}({ranges},"done")"#);
+            set(&mut wb, &[("H1", &formula)]);
+            assert_eq!(get(&wb, "H1"), err(ErrorKind::Value), "{formula}");
+        }
+    }
+    // Only the shape must match. The ranges can start on different rows.
+    set(&mut wb, &[("H1", r#"=SUMIFS(B2:B3,A1:A2,"done")"#)]);
+    assert_eq!(num(&wb, "H1"), 180.0);
+    // The single-condition functions allow a differently sized target.
+    set(&mut wb, &[("H1", r#"=SUMIF(A1:A2,"done",B1:B3)"#)]);
+    assert_eq!(num(&wb, "H1"), 50.0);
+    set(&mut wb, &[("H1", r#"=AVERAGEIF(A1:A2,"done",B1:B3)"#)]);
+    assert_eq!(num(&wb, "H1"), 25.0);
+}
+
+#[test]
 fn array_arithmetic_spills() {
     let mut wb = build(&[
         ("A1", "1"),

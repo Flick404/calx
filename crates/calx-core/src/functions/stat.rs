@@ -121,14 +121,12 @@ fn countif(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
     num((n + set.unvisited_blank_matches()) as f64)
 }
 
-/// Numbers of `target` at the positions where every criterion holds.
+/// Numbers at the positions where every criterion holds.
 fn matched_numbers(
     c: &EvalCtx,
-    target: &Operand,
-    pairs: &[Operand],
+    set: CriteriaSet,
+    grid: Numbers<'_>,
 ) -> Result<Vec<f64>, ErrorKind> {
-    let set = CriteriaSet::new(c, pairs)?;
-    let grid = Numbers::new(c, target);
     let mut out = Vec::new();
     let mut err = None;
     set.for_each_match(c, &mut |r, col| match grid.number(c, r, col) {
@@ -143,21 +141,25 @@ fn matched_numbers(
 }
 
 fn averageif(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    let target = c.opt(a, 2).unwrap_or(&a[0]).clone();
-    num(mean(&matched_numbers(c, &target, &a[0..2])?)?)
+    let set = CriteriaSet::new(c, &a[0..2])?;
+    let target = Numbers::new(c, c.opt(a, 2).unwrap_or(&a[0]));
+    num(mean(&matched_numbers(c, set, target)?)?)
 }
 
 fn averageifs(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    num(mean(&matched_numbers(c, &a[0], &a[1..])?)?)
+    let (set, target) = CriteriaSet::with_target(c, a)?;
+    num(mean(&matched_numbers(c, set, target)?)?)
 }
 
 fn maxifs(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    let xs = matched_numbers(c, &a[0], &a[1..])?;
+    let (set, target) = CriteriaSet::with_target(c, a)?;
+    let xs = matched_numbers(c, set, target)?;
     num(xs.iter().copied().reduce(f64::max).unwrap_or(0.0))
 }
 
 fn minifs(c: &mut EvalCtx, a: &[Operand]) -> FnResult {
-    let xs = matched_numbers(c, &a[0], &a[1..])?;
+    let (set, target) = CriteriaSet::with_target(c, a)?;
+    let xs = matched_numbers(c, set, target)?;
     num(xs.iter().copied().reduce(f64::min).unwrap_or(0.0))
 }
 
